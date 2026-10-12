@@ -161,6 +161,13 @@ Codex Desktop still holds fails once with a reason instead of five times,
 - `unsnooze update` and `unsnooze doctor` failed on Windows with
   `spawnSync npm ENOENT`. They now run npm in a way Windows accepts (#49).
 
+## 1.20.1-pulse.3 — 2026-10-12
+
+- Exercise worker death after an account-switch commit and before forwarding,
+  then verify recovery with the same selected account and conversation.
+- Bound test-file concurrency to four so nightly checks can coexist with active
+  agent sessions; keep the tests' internal multi-process races intact.
+
 ## 1.20.1-pulse.2 — 2026-10-12
 
 - Parse Antigravity's live grouped quota buckets with exact remaining fractions.
