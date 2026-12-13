@@ -6,7 +6,7 @@
 # the devbox socket directory (uid 2000, 0700) and the units in /etc/systemd/system (daemon-reload only).
 # Cutover steps: docs/host-daemon.md.
 set -euo pipefail
-SRC=${1:-/srv/data/apps/devbox/home/projects/WebstormProjects/unsnooze}
+SRC=${1:-/srv/data/apps/devbox/home/projects/unsnooze}
 HERE=$SRC/deploy/host
 PREFIX=/usr/local/lib/unsnooze-host
 NODE=/usr/local/bin/node
