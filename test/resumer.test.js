@@ -1793,6 +1793,20 @@ test('herdr: a pane stamped with this record\'s own lease is adopted', async () 
   assert.equal(readState().sessions[rec.key].leaseId, 'mine');
 });
 
+test('herdr: the managed-account gate is asked again for an adopted pane', async () => {
+  const rec = seed({ mux: 'herdr', pane: null, paneOwner: null, muxSession: null });
+  const mux = herdrFake({ matches: [{ pane: 'w1:p4', paneOwner: 'default', status: 'idle', stamp: null }] });
+  const accountGate = async record => record.pane === 'w1:p4'
+    ? { ready: false, managed: true, reason: 'switching accounts', retryAt: Date.now() + 60_000 }
+    : { ready: true, managed: true };
+  assert.equal(await dispatchOne(rec, { mux, accountGate }), 'held');
+  assert.equal(mux.calls.sent.length, 0);
+  assert.equal(mux.calls.windows, 0);
+  const saved = readState().sessions[rec.key];
+  assert.equal(saved.status, 'stopped');
+  assert.equal(saved.attempts, 0);
+});
+
 test('herdr: no matching session → new-tab fallback is kept', async () => {
   const rec = seed({ mux: 'herdr', pane: null, paneOwner: null });
   const mux = herdrFake({ matches: [] });

@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.22.1-pulse.8 — 2026-12-25
+
+- Keep a caller-supplied managed-account gate when a stop is moved to the
+  existing pane of its conversation; the second check used the default gate.
+- Ignore an inherited `HC_TERMINAL_ID` before a managed launch decides whether
+  to wrap, so router credentials are not applied ahead of the wrapped session.
+- Mark an Antigravity stop that upstream's log watcher recorded without a lease,
+  or only after an account switch, as resumed once the replacement child has
+  continued that conversation, so it is not woken a second time.
+
 ## 1.22.1 — 2026-12-20
 
 unsnooze can now be sponsored.

@@ -44,8 +44,8 @@ export async function runAccountLaunch(provider, args, {
     // Re-exec into the multiplexer before applying per-launch credentials and
     // header identities. Otherwise the inner wrapper inherits an outer ID.
     if (!launchFn && !args.some(x => ['-p', '--print'].includes(x))) {
-      const { getMultiplexer } = await import('../multiplexer.js');
-      const mux = getMultiplexer();
+      const { launchMultiplexer } = await import('../multiplexer.js');
+      const mux = launchMultiplexer();
       if (!mux.inside() && mux.available()) {
         return (await import('../launcher.js')).runLauncher(args, provider, { forceWatch: true });
       }

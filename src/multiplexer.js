@@ -6,6 +6,8 @@ import cmux from './multiplexers/cmux.js';
 import headless from './multiplexers/headless.js';
 import { getConfig } from './settings.js';
 import { MUX_NAMES as NAMES } from './config.js';
+import { forgetTerminalEnv } from './spawn.js';
+import { makeLogger } from './logger.js';
 
 // Can this backend deliver a resume prompt by typing it into a live pane?
 // headless cannot — there is no pane — so adapters must put the prompt in argv
@@ -91,3 +93,19 @@ const factory = createMultiplexerFactory();
 export const getMultiplexer = (...args) => factory.getMultiplexer(...args);
 export const available = (...args) => factory.available(...args);
 export const inside = (...args) => factory.inside(...args);
+
+// The backend a launch starts in. A herdr-core variable inherited from a tab
+// (`code .`, a terminal app opened from one) names a terminal this launch does
+// not run in. Watching that tab would type into whatever it runs: forget the
+// tab — for the agent too — and choose again. A managed launch asks this before
+// it decides whether to wrap, so router credentials are never set ahead of it.
+export function launchMultiplexer() {
+  let mux = getMultiplexer();
+  if (mux.name === 'hc' && typeof mux.runsProcess === 'function'
+    && !mux.runsProcess(mux.currentPaneId(), process.pid)) {
+    makeLogger('launcher')(`herdr-core terminal ${mux.currentPaneId()} does not run this launch (an inherited variable) — ignoring it`);
+    forgetTerminalEnv();
+    mux = getMultiplexer();
+  }
+  return mux;
+}

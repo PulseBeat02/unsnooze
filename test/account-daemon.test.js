@@ -190,8 +190,11 @@ test('supervisor replaces a killed worker at the same port and worker restarts i
   });
   process.kill(initialLegacy, 'SIGKILL');
   const restartedLegacy = await until(() => {
-    const pid = read(join(stateDir, 'legacy.json')).pid;
-    return pid !== initialLegacy && pid;
+    // The fixture rewrites this file in place: a half-written read is retried.
+    try {
+      const pid = read(join(stateDir, 'legacy.json')).pid;
+      return pid !== initialLegacy && pid;
+    } catch { return null; }
   });
   assert.notEqual(restartedLegacy, initialLegacy);
   process.kill(first.pid, 'SIGKILL');

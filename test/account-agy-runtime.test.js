@@ -125,6 +125,39 @@ test('idle threshold handoff waits for a stable composer then resumes the same c
   assert.equal(readPrivateJson(f.nativePath).token.access_token, 'b');
 });
 
+test('a log-detected stop without a lease is not woken again after the switch', async () => {
+  for (const exitCode of [0, 1]) {
+    const f = setup(); let choices = 0, calls = 0;
+    const stop = extra => ({ agent: 'agy', sessionId: 'logged-session', status: 'stopped', leaseId: null, ...extra });
+    const state = { sessions: { before: stop({ detectedAt: Date.now() - 1000 }) } };
+    await runManagedAgy(['--conversation', 'logged-session'], {
+      stateDir: f.dir, nativePath: f.nativePath, intervalMs: 5, ownerAliveFn: () => false,
+      selectFn: async () => ({ account: f.accounts[choices++ ? 1 : 0] }),
+      idleFn: async () => ({ sessionId: 'logged-session', signature: 'stable-empty-composer' }),
+      readStateFn: () => state, updateStateFn: fn => fn(state),
+      launchFn: async (args, provider, options) => {
+        if (++calls > 1) {
+          // Recorded only now, for the quota error that came before the switch.
+          state.sessions.late = stop({ detectedAt: Date.now(), bannerAt: Date.now() - 1000 });
+          state.sessions.fresh = stop({ detectedAt: Date.now() + 60_000 });
+          options.onChild({ kill() {} }, { leaseId: 'replacement' });
+          return exitCode;
+        }
+        return new Promise(resolve => {
+          const keepAlive = setInterval(() => {}, 100);
+          options.onChild({ kill: () => { clearInterval(keepAlive); resolve(1); } }, { leaseId: 'first' });
+        });
+      },
+    });
+    assert.equal(calls, 2);
+    // A replacement that failed at once answered neither: both stay queued.
+    for (const key of ['before', 'late']) {
+      assert.equal(state.sessions[key].status, exitCode === 0 ? 'resumed' : 'stopped');
+    }
+    assert.equal(state.sessions.fresh.status, 'stopped');
+  }
+});
+
 test('threshold readiness rejects busy, draft, unowned and unidentified panes', async () => {
   const lease = { pane: '%1', mux: 'tmux' };
   const options = { matchesLease: async () => true, ownsPane: async () => true,

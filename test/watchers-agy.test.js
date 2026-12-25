@@ -12,7 +12,9 @@ process.env.UNSNOOZE_STATE_DIR = join(DIR, 'state');
 process.env.UNSNOOZE_NOTIFICATIONS = 'off';
 
 const { parseGlogLines, parseQuotaLine, parseGlogLine, glogTimestampMs } = await import('../src/watchers/agy.js');
-const { createWatcher, agySource, defaultSources } = await import('../src/watcher.js');
+const { createWatcher, agySource, defaultSources, dispatchCandidate } = await import('../src/watcher.js');
+const { upsertSession, readState } = await import('../src/state.js');
+const { RESET_MARGIN_MS } = await import('../src/config.js');
 const { parseResetTime } = await import('../src/time-parser.js');
 
 after(() => rmSync(DIR, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
@@ -126,6 +128,29 @@ test('watcher reads context logged in earlier ticks and emits one stop per error
 
   await watcher.tick();
   assert.equal(stops.length, 1, 'no growth, no new stop');
+});
+
+test('one quota stop seen by the pane monitor and the log watcher is one queue entry', async () => {
+  process.env.UNSNOOZE_AGENT_AGY = 'true';
+  const root = join(DIR, 'w-one');
+  mkdirSync(root);
+  const resetAt = Date.now() + WAIT_MS + RESET_MARGIN_MS;
+  upsertSession({ agent: 'agy', sessionId: CONV, cwd: WS, pane: '%1', mux: 'tmux', status: 'stopped',
+    limitType: '5h', detectedVia: 'monitor', detectedAt: Date.now(), resetAt, resetSource: 'relative', attempts: 0 });
+  const watcher = createWatcher({
+    sources: [agySource({ roots: [root] })],
+    offsetsPath: join(DIR, 'w-one', 'offsets.json'),
+    onStop: rec => dispatchCandidate(rec),
+  });
+  await watcher.tick();
+  const now = new Date();
+  writeFileSync(join(root, fileName(now)), [...startup(now), forwarding(now), quotaLine(now)].join('\n') + '\n');
+  await watcher.tick();
+  const queued = Object.values(readState().sessions);
+  assert.equal(queued.length, 1);
+  assert.equal(queued[0].pane, '%1');
+  assert.ok(Math.abs(queued[0].resetAt - resetAt) < 5_000, `one reset time: ${queued[0].resetAt}`);
+  delete process.env.UNSNOOZE_AGENT_AGY;
 });
 
 test('stale glog errors are dropped by the freshness window', async () => {

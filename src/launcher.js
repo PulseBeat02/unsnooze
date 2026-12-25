@@ -5,10 +5,10 @@
 //   - -p/--print, -h/--help, -v/-V/--version: pure pass-through, no monitor (nothing interactive to scrape)
 
 import { spawn, spawnSync } from 'node:child_process';
-import { getMultiplexer } from './multiplexer.js';
+import { launchMultiplexer } from './multiplexer.js';
 import { getAgent } from './agents/index.js';
 import { getConfig, resolveLaunchExtraArgs } from './settings.js';
-import { spawnDetached, monitorSpawnArgs, ensureDaemon, forgetTerminalEnv } from './spawn.js';
+import { spawnDetached, monitorSpawnArgs, ensureDaemon } from './spawn.js';
 import { makeLogger } from './logger.js';
 import { createLeaseId, processBirth, writeLease, removeLease } from './lease.js';
 import { recordOwnedSession } from './mux-sessions.js';
@@ -103,17 +103,7 @@ export function runLauncher(args, agentId = 'claude', {
   // session, where the outer launch has applied them once already.
   args = [...resolveLaunchExtraArgs(agent.id), ...args];
 
-  let mux = getMultiplexer();
-  // A herdr-core variable inherited from a tab (`code .`, a terminal app
-  // opened from one) names a terminal this launch does not run in. Watching
-  // that tab would type into whatever it runs: forget the tab — for the agent
-  // too — and choose again.
-  if (mux.name === 'hc' && typeof mux.runsProcess === 'function'
-    && !mux.runsProcess(mux.currentPaneId(), process.pid)) {
-    log(`herdr-core terminal ${mux.currentPaneId()} does not run this launch (an inherited variable) — ignoring it`);
-    forgetTerminalEnv();
-    mux = getMultiplexer();
-  }
+  const mux = launchMultiplexer();
   if (!mux.inside()) {
     if (!mux.available()) {
       // Degrade gracefully: run the CLI unwatched rather than dying.

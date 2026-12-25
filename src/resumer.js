@@ -990,7 +990,7 @@ export async function dispatchOne(rec, {
       if (found) {
         return dispatchOne(found.rec, {
           mux: found.mux, resolveMux, resumeMessage: baseMessage, selfCmd,
-          fingerprint, notifier, matchesLease, contextTokens, adoptExisting: false, adopted: true, paneFinders,
+          fingerprint, notifier, matchesLease, contextTokens, adoptExisting: false, adopted: true, paneFinders, accountGate,
         });
       }
     }

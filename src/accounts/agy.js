@@ -163,8 +163,25 @@ export async function runManagedAgy(args, { stateDir = STATE_DIR, launchFn = nul
       installAgyCredential(account, nativePath);
       journal.phase = 'prepared'; atomicPrivateJson(journalPath, journal);
       let child = null, lease = null, switching = null, inFlight = null, ended = false, lastIdle = null;
+      // agy's log watcher can record the stop that caused a switch without a
+      // lease, or only after the switch. This child already continues that
+      // conversation, so waking it again later would repeat the turn.
+      const settleAnsweredStops = () => {
+        if (!child || !resumeTarget) return;
+        const answered = s => s.agent === 'agy' && s.status === 'stopped'
+          && s.sessionId === resumeTarget.sessionId && (s.bannerAt ?? s.detectedAt) < journal.startedAt;
+        if (!Object.values(read().sessions || {}).some(answered)) return;
+        update(state => {
+          for (const record of Object.values(state.sessions).filter(answered)) {
+            Object.assign(record, { status: 'resumed', resumedBy: 'unsnooze', bannerCleared: true,
+              lastAttemptAt: Date.now(), lastError: null });
+          }
+          return state;
+        });
+      };
       const check = async () => {
         if (!lease || !child || switching || ended) return;
+        settleAnsweredStops();
         saveAgyCredential(account, nativePath);
         const stopped = Object.values(read().sessions || {}).find(s => s.agent === 'agy'
           && s.leaseId === lease.leaseId && s.status === 'stopped' && s.sessionId);
@@ -217,6 +234,8 @@ export async function runManagedAgy(args, { stateDir = STATE_DIR, launchFn = nul
         ended = true; clearInterval(timer);
         if (inFlight) await inFlight;
         saveAgyCredential(account, nativePath);
+        // A failed child answered nothing: its stop stays queued for a retry.
+        if (code === 0) settleAnsweredStops();
         if (!ownerAliveFn(journal)) {
           journal.phase = 'complete'; atomicPrivateJson(journalPath, journal);
         }
