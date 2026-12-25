@@ -339,7 +339,9 @@ test('fresh heartbeat and OS birth identity are both required before trusting he
 });
 
 // What an autostart unit's `unsnooze daemon` runs: it must stay the unit's main process.
-test('a foreground supervisor stays alive while healthy and stops cleanly on SIGTERM', async t => {
+// Windows ends the process without running its SIGTERM handler.
+const SKIP_WIN32 = process.platform === 'win32' ? 'SIGTERM is a forced kill on Windows' : false;
+test('a foreground supervisor stays alive while healthy and stops cleanly on SIGTERM', { skip: SKIP_WIN32 }, async t => {
   const stateDir = join(DIR, 'foreground');
   const port = await freePort();
   t.after(() => stopAccountDaemon({ stateDir }));

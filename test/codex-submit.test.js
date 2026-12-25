@@ -119,6 +119,23 @@ test('submission recovery respects busy panes, ownership changes, and cancellati
   assert.equal(cancelled.counts().enters, 0);
 });
 
+test('a busy Codex pane under the old banner is never a failed verification', async () => {
+  const wake = await sentDraft();
+  // The prompt was submitted and the agent is working: no draft, banner still on screen.
+  wake.screen(`${banner}\n\n› ${message}\n\n• Working (esc to interrupt)\n› \n\n  gpt-5.4 · /tmp/project\n`);
+  assert.equal(pendingCodexPrompt(await wake.mux.capturePane(), message), false);
+  assert.ok(wake.current().pendingPrompt);
+  for (let i = 0; i < 4; i++) {
+    assert.equal(await verifyOne(wake.rec.key, { resolveMux: () => wake.mux }), 'pending');
+  }
+  assert.equal(wake.current().status, 'resuming');
+  assert.equal(wake.current().attempts, 0);
+  assert.equal(wake.current().verifyRetries || 0, 0);
+  assert.deepEqual(wake.counts(), { texts: 1, enters: 0 });
+  wake.screen('• Done.\n› \n');
+  assert.equal(await verifyOne(wake.rec.key, { resolveMux: () => wake.mux }), 'resumed');
+});
+
 test('unreadable captures fail visibly instead of retyping a possibly unsubmitted wake', async () => {
   const f = await sentDraft();
   f.mux.capturePane = async () => { throw new Error('capture unavailable'); };

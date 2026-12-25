@@ -1642,16 +1642,21 @@ test('verifyOne: an old banner in scrollback does not undo a wake the transcript
 
 test('verifyOne: a busy footer under an old banner keeps the record resuming', async () => {
   const rec = seed({ pane: '%322', agent: 'claude', status: 'resuming', cwd: '/tmp/proj-verify-busy' });
+  let sent = 0;
   const mux = {
     capturePane: async () => "⚠ You've hit your 5-hour limit\n· resets 9pm (UTC)\n> Continue\n✻ Working… (esc to interrupt)",
+    sendText: async () => { sent++; },
   };
 
-  await verifyOne(rec.key, { resolveMux: () => mux });
+  for (let tick = 0; tick < 5; tick++) {
+    assert.equal(await verifyOne(rec.key, { resolveMux: () => mux }), 'pending');
+  }
 
   const saved = readState().sessions[rec.key];
   assert.equal(saved.status, 'resuming', 'checked again on the next tick');
-  assert.equal(saved.verifyRetries, 1);
+  assert.equal(saved.verifyRetries || 0, 0);
   assert.equal(saved.attempts, 0);
+  assert.equal(sent, 0, 'the resume message is not typed again');
 });
 
 test('verifyOne: a live banner on an idle pane with no progress still goes back to stopped', async () => {

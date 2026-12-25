@@ -13,7 +13,7 @@ import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   mkdtempSync, rmSync, existsSync, readdirSync, readFileSync, mkdirSync,
-  writeFileSync, chmodSync, statSync,
+  writeFileSync, chmodSync, statSync, symlinkSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -249,9 +249,12 @@ test('reinstalling over the old env-prefixed command keeps the original and swap
   const oldForm = `UNSNOOZE_STATUSLINE_ORIG=${JSON.stringify('echo hello')} node ${JSON.stringify(script)}`;
   writeFileSync(fx.settingsPath, JSON.stringify({ statusLine: { type: 'command', command: oldForm, padding: 1 } }));
 
+  const before = readFileSync(fx.settingsPath, 'utf-8');
+
   const r = installStatuslineShim({ settingsPath: fx.settingsPath, shimDir: fx.shimDir });
   assert.equal(r.already, true);
   assert.equal(r.upgraded, true);
+  assert.equal(readFileSync(`${fx.settingsPath}.unsnooze.bak`, 'utf-8'), before);
   const upgraded = readSettings(fx.settingsPath).statusLine;
   assert.equal(upgraded.command, `node ${JSON.stringify(script)}`);
   assert.equal(upgraded.padding, 1);
@@ -267,4 +270,30 @@ test('reinstalling over the old env-prefixed command keeps the original and swap
   installStatuslineShim({ settingsPath: fx.settingsPath, shimDir: fx.shimDir });
   const recovered = JSON.parse(readFileSync(join(fx.shimDir, 'statusline-original.json'), 'utf-8'));
   assert.equal(recovered.command, 'echo hello');
+});
+
+test('an upgrade that cannot save the original leaves the env-prefixed command in place', () => {
+  const upgradeFixture = environmentValue => {
+    const fixture = installFixture({});
+    mkdirSync(fixture.shimDir, { recursive: true });
+    const script = writeStatuslineShimScript(fixture.shimDir);
+    const command = `UNSNOOZE_STATUSLINE_ORIG=${environmentValue} node ${JSON.stringify(script)}`;
+    const text = JSON.stringify({ statusLine: { type: 'command', command } });
+    writeFileSync(fixture.settingsPath, text);
+    return { ...fixture, text };
+  };
+  const assertRefused = (fixture, error) => {
+    assert.throws(() => installStatuslineShim({ settingsPath: fixture.settingsPath, shimDir: fixture.shimDir }), error);
+    assert.equal(readFileSync(fixture.settingsPath, 'utf-8'), fixture.text);
+  };
+
+  // Quoted like a JSON string, but \q is not a JSON escape.
+  assertRefused(upgradeFixture('"echo \\q"'), /UNSNOOZE_STATUSLINE_ORIG/);
+
+  // A dangling link reads as "no metadata yet" and cannot be written through.
+  if (!POSIX) return;
+  const unwritable = upgradeFixture(JSON.stringify('echo hello'));
+  symlinkSync(join(unwritable.root, 'no-such-dir', 'meta.json'),
+    join(unwritable.shimDir, 'statusline-original.json'));
+  assertRefused(unwritable, /ENOENT/);
 });
