@@ -25,6 +25,8 @@ import { remoteAction } from '../fleet.js';
 
 const h = React.createElement;
 
+const NOTICE_MS = 10_000;
+
 const TABS = [
   { id: 'status', label: 'Status', key: '1' },
   { id: 'usage', label: 'Usage', key: '2' },
@@ -110,6 +112,13 @@ function Dashboard({ initialTab = 'status' } = {}) {
   const [usageBusy, setUsageBusy] = useState(false);
   const [fleetBusy, setFleetBusy] = useState(false);
   const [err, setErr] = useState(null);
+  // One-off messages from tabs ("queued p-…", "could not remove …"). Kept apart
+  // from `err`: refreshStatus clears that every second, which left a message
+  // visible for about a second. These stay until they expire.
+  const [notice, setNotice] = useState(null);
+  const showNotice = useCallback((message) => {
+    setNotice(message == null ? null : { message, until: Date.now() + NOTICE_MS });
+  }, []);
   // Prompts tab's add-form owns raw keyboard input while a TextInput/step
   // selector has focus (typing "r" or "1" into a prompt must not refresh or
   // switch tabs underneath it) — set true while that form is open, false the
@@ -314,7 +323,7 @@ function Dashboard({ initialTab = 'status' } = {}) {
     case 'fleet': main = h(FleetTab, { data: fleetData, selected: sel, onSelect: setSelected }); break;
     case 'prompts': main = h(PromptsTab, {
       data: statusData?.promptQueue, now: nowTick, sessions: statusData?.sessions,
-      selected: sel, onSelect: setSelected, onRefresh: refreshStatus, onStatus: setErr,
+      selected: sel, onSelect: setSelected, onRefresh: refreshStatus, onStatus: showNotice,
       onFormOpenChange: setInputCaptured,
     }); break;
     default: main = h(StatusTab, { data: statusWithNow, selected: sel, onSelect: setSelected });
@@ -356,6 +365,7 @@ function Dashboard({ initialTab = 'status' } = {}) {
     // Body
     h(Box, { flexDirection: 'column', flexGrow: 1, paddingX: 1, paddingTop: 1 },
       err ? h(Text, { color: theme.crit }, `error: ${err}`) : null,
+      notice && nowTick < notice.until ? h(Text, { color: theme.warn }, notice.message) : null,
       main,
     ),
     // Footer: context keys + brand mark

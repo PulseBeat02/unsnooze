@@ -31,8 +31,8 @@ const TERMS = [
   },
   {
     dt: 'Nearly zero network, zero telemetry',
-    dd: <>One daily version check to the npm registry (nothing identifying; off with one
-      setting), and push notifications only if you configure an ntfy topic. All state stays
+    dd: <>An optional daily version check to the npm registry (off by default; nothing
+      identifying), and push notifications only if you configure an ntfy topic. All state stays
       local and owner-only (0700/0600) under <code className="chip">~/.unsnooze</code>.</>,
   },
   {

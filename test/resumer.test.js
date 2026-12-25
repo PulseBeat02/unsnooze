@@ -1538,6 +1538,135 @@ test('awaitReadyAndSend: never idle → timeout', async () => {
   assert.deepEqual(sent, []);
 });
 
+test('a rejecting sendText on a live pane is a retry, not a record stuck in resuming', async () => {
+  const rec = seed({ pane: '%301', agent: 'claude' });
+  const mux = {
+    paneAlive: async () => true,
+    paneCurrentCommand: async () => 'claude',
+    capturePane: async () => '❯ \n',
+    sendText: async () => { throw new Error('tmux send-keys failed'); },
+  };
+
+  assert.equal(await dispatchOne(rec, { mux }), 'retry');
+  const saved = readState().sessions[rec.key];
+  assert.equal(saved.status, 'stopped', 'the claim is released so the record can be retried');
+  assert.match(saved.lastError, /send: tmux send-keys failed/);
+});
+
+test('a rejecting sendText after a reopen takes the retry path with the real error', async () => {
+  const rec = seed({ pane: '%302', agent: 'claude', sessionId: '44444444-5555-4666-8777-888888888888' });
+  const mux = {
+    paneAlive: async () => false,
+    paneCurrentCommand: async () => null,
+    capturePane: async () => '❯ \n',
+    sendText: async () => { throw new Error('pane vanished'); },
+    newWindow: async () => ({ pane: '%303', paneOwner: null }),
+  };
+
+  assert.equal(await dispatchOne(rec, { mux }), 'retry');
+  const saved = readState().sessions[rec.key];
+  assert.equal(saved.status, 'stopped');
+  assert.equal(saved.attempts, 1, 'the failed attempt is counted once');
+  assert.match(saved.lastError, /send: pane vanished/);
+});
+
+test('runResumer: one record whose multiplexer cannot be resolved does not starve the next', async () => {
+  updateState(state => { state.sessions = {}; });
+  const broken = seed({ pane: '%311', agent: 'codex', mux: 'not-a-multiplexer' });
+  const healthy = seed({ pane: '%312', agent: 'codex' });
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 30_000);   // safety net only
+  let sent = 0;
+  const fakeMux = {
+    paneAlive: async () => true,
+    paneCurrentCommand: async () => 'codex',
+    capturePane: async () => (sent === 0 ? '› ' : 'working normally'),
+    sendText: async () => { sent += 1; ctrl.abort(); },
+  };
+  const resolveMux = current => {
+    if (current.key === broken.key) throw new Error('unknown multiplexer not-a-multiplexer');
+    return fakeMux;
+  };
+
+  const code = await runResumer({ resolveMux, pollInterval: 1, signal: ctrl.signal });
+  clearTimeout(timer);
+
+  assert.equal(code, 0);
+  assert.equal(sent, 1, 'the healthy record was dispatched in the same tick');
+  const failed = readState().sessions[broken.key];
+  assert.equal(failed.status, 'stopped');
+  assert.equal(failed.attempts, 1);
+  assert.match(failed.lastError, /unknown multiplexer/);
+  assert.notEqual(readState().sessions[healthy.key].status, 'stopped');
+});
+
+test('an account-gate hold is logged once per reason, not silently and not every tick', async () => {
+  const rec = seed({ pane: '%331', agent: 'claude' });
+  const mux = { paneAlive: async () => true, capturePane: async () => '❯ \n', sendText: async () => {} };
+  let reason = 'all_accounts_exhausted';
+  const accountGate = async () => ({ ready: false, managed: true, reason, retryAt: Date.now() + 60_000 });
+  const before = (() => { try { return readFileSync(LOG_FILE, 'utf-8'); } catch { return ''; } })();
+
+  assert.equal(await dispatchOne(rec, { mux, accountGate }), 'held');
+  assert.equal(await dispatchOne(rec, { mux, accountGate }), 'held');
+  reason = 'account_check_unavailable';
+  assert.equal(await dispatchOne(rec, { mux, accountGate }), 'held');
+
+  const added = readFileSync(LOG_FILE, 'utf-8').slice(before.length);
+  assert.equal(added.match(/held by the account gate \(all_accounts_exhausted/g)?.length, 1);
+  assert.equal(added.match(/held by the account gate \(account_check_unavailable/g)?.length, 1);
+});
+
+test('verifyOne: an old banner in scrollback does not undo a wake the transcript shows worked', async () => {
+  const detectedAt = Date.now() - 10_000;
+  const rec = seed({
+    pane: '%321', agent: 'claude', status: 'resuming', cwd: '/tmp/proj-verify-progress',
+    sessionId: '00000000-0000-4000-8000-000000000321', detectedAt, bannerAt: detectedAt,
+  });
+  const path = transcriptPath(rec.cwd, rec.sessionId);
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, JSON.stringify({
+    type: 'assistant', timestamp: new Date(detectedAt + 1000).toISOString(),
+    message: { role: 'assistant', usage: { input_tokens: 2, output_tokens: 1 } },
+  }) + '\n');
+  const mux = {
+    capturePane: async () => "⚠ You've hit your 5-hour limit\n· resets 9pm (UTC)\n> Continue where you left off\n⏺ on it",
+  };
+
+  await verifyOne(rec.key, { resolveMux: () => mux });
+
+  const saved = readState().sessions[rec.key];
+  assert.equal(saved.status, 'resumed');
+  assert.equal(saved.attempts, 0, 'no failed attempt is charged');
+});
+
+test('verifyOne: a busy footer under an old banner keeps the record resuming', async () => {
+  const rec = seed({ pane: '%322', agent: 'claude', status: 'resuming', cwd: '/tmp/proj-verify-busy' });
+  const mux = {
+    capturePane: async () => "⚠ You've hit your 5-hour limit\n· resets 9pm (UTC)\n> Continue\n✻ Working… (esc to interrupt)",
+  };
+
+  await verifyOne(rec.key, { resolveMux: () => mux });
+
+  const saved = readState().sessions[rec.key];
+  assert.equal(saved.status, 'resuming', 'checked again on the next tick');
+  assert.equal(saved.verifyRetries, 1);
+  assert.equal(saved.attempts, 0);
+});
+
+test('verifyOne: a live banner on an idle pane with no progress still goes back to stopped', async () => {
+  const rec = seed({ pane: '%323', agent: 'claude', status: 'resuming', cwd: '/tmp/proj-verify-idle' });
+  const mux = {
+    capturePane: async () => "⚠ You've hit your 5-hour limit\n· resets 9pm (UTC)\n> ",
+  };
+
+  await verifyOne(rec.key, { resolveMux: () => mux });
+
+  const saved = readState().sessions[rec.key];
+  assert.equal(saved.status, 'stopped');
+  assert.equal(saved.attempts, 1);
+});
+
 test('awaitReadyAndSend: capturePane throwing keeps polling instead of crashing', async () => {
   const agent = getAgent('claude');
   let calls = 0;

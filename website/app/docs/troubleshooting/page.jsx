@@ -180,10 +180,10 @@ export default function TroubleshootingDocsPage() {
                 session) when a wake will be expensive.</p>
 
               <h3>How do I update?</h3>
-              <p><C>unsnooze update</C> (or <C>npm i -g unsnooze</C>). unsnooze checks npm at most
-                once a day and tells you when a newer version exists; after updating, the next
-                command shows what's new. Turn the check off with{' '}
-                <C>unsnooze config set updateCheck off</C>.</p>
+              <p><C>unsnooze update</C> (or <C>npm i -g unsnooze</C>). The version check is off by
+                default. Turn it on with <C>unsnooze config set updateCheck on</C> and unsnooze checks
+                npm at most once a day and tells you when a newer version exists; after updating,
+                the next command shows what's new.</p>
             </section>
 
             <section className="doc-sec" id="security">
@@ -203,8 +203,8 @@ export default function TroubleshootingDocsPage() {
                   everything after the wake. Headless Codex revivals pass{' '}
                   <C>--skip-git-repo-check</C>, since <C>codex exec</C> refuses non-git folders the
                   session already ran in.</li>
-                <li>Nearly zero network: one daily version check, plus ntfy only if you configure
-                  it. Zero telemetry; state stays owner-only (0700/0600) in <C>~/.unsnooze</C>.</li>
+                <li>Nearly zero network: a daily version check only if you turn it on, plus ntfy
+                  only if you configure it. Zero telemetry; state stays owner-only (0700/0600) in <C>~/.unsnooze</C>.</li>
                 <li>Releases are published to npm by CI with provenance.</li>
               </ul>
               <p><strong>Honest limits:</strong> unsnooze does inject keystrokes into your live

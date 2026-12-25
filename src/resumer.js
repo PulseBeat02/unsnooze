@@ -4,7 +4,7 @@
 // fires on the next tick), then re-opens/continues every due session.
 // Exits when no non-terminal records remain; the next limit event respawns it.
 
-import { writeFileSync, readFileSync, unlinkSync } from 'node:fs';
+import { writeFileSync, readFileSync, unlinkSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { getMultiplexer, backendCanType } from './multiplexer.js';
@@ -36,7 +36,7 @@ import {
 import { parsePidAddress } from './multiplexers/headless.js';
 import { autoReapIfEnabled, attachHint } from './reap.js';
 import { tickUsageWarnings } from './usage.js';
-import { accountResumeGate } from './accounts/gate.js';
+import { accountResumeGate, isAccountManaged } from './accounts/gate.js';
 
 const log = makeLogger('resumer');
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -65,24 +65,72 @@ function defaultIsResumer(pid) {
   }
 }
 
+// `wx` creates the file BEFORE the pid is written, so a lock that is still
+// empty may be a live acquirer mid-write, not a dead one. Past this age an
+// empty lock really is debris.
+const EMPTY_LOCK_GRACE_MS = 5_000;
+
+// Create the lock with our pid; true only when it reads back as ours.
+function tryCreateLock() {
+  try {
+    writeFileSync(RESUMER_LOCK, String(process.pid), { flag: 'wx', mode: 0o600 });
+  } catch {
+    return false;   // exists (or unwritable) — the caller inspects the holder
+  }
+  try { return parseInt(readFileSync(RESUMER_LOCK, 'utf-8'), 10) === process.pid; }
+  catch { return false; }
+}
+
+// 'mine' | 'held' | 'stale' | 'gone' — what the current lock file means.
+function judgeLock(isResumer) {
+  let text;
+  let mtimeMs;
+  try {
+    text = readFileSync(RESUMER_LOCK, 'utf-8');
+    mtimeMs = statSync(RESUMER_LOCK).mtimeMs;
+  } catch {
+    return 'gone';
+  }
+  if (text.trim() === '') return Date.now() - mtimeMs > EMPTY_LOCK_GRACE_MS ? 'stale' : 'held';
+  const pid = parseInt(text, 10);
+  if (pid === process.pid) return 'mine';
+  if (Number.isFinite(pid) && pidAlive(pid) && isResumer(pid)) return 'held';
+  return 'stale';
+}
+
+// Replacing a stale lock is read-judge-unlink-create, which two takers can
+// interleave (A unlinks, creates; B then unlinks A's fresh lock). Serialize
+// the whole sequence under the state lock and judge again inside it, so the
+// second taker sees the first one's live lock and backs off.
+function takeOverStaleLock(isResumer) {
+  let acquired = false;
+  try {
+    updateState(() => {
+      const verdict = judgeLock(isResumer);
+      if (verdict === 'mine') { acquired = true; return; }
+      if (verdict === 'held') return;
+      if (verdict === 'stale') {
+        try { unlinkSync(RESUMER_LOCK); } catch { /* raced with a cleaner */ }
+      }
+      acquired = tryCreateLock();
+    });
+  } catch {
+    return false;   // state lock timeout: stay out this tick, the next one retries
+  }
+  return acquired;
+}
+
 // Atomic acquire: `wx` create wins or loses the race outright — no
 // read-check-write window. A held lock is honored only when its pid is alive
 // AND looks like a resumer; stale/garbage/recycled locks are replaced.
 export function acquireSingleton({ isResumer = defaultIsResumer } = {}) {
   ensureStateDir();
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      writeFileSync(RESUMER_LOCK, String(process.pid), { flag: 'wx', mode: 0o600 });
-      return true;
-    } catch { /* lock exists — inspect the holder below */ }
-    let pid = NaN;
-    try { pid = parseInt(readFileSync(RESUMER_LOCK, 'utf-8'), 10); }
-    catch { /* vanished between wx and read — retry the create */ }
-    if (pid === process.pid) return true;   // we already hold it
-    if (Number.isFinite(pid) && pidAlive(pid) && isResumer(pid)) return false;
-    try { unlinkSync(RESUMER_LOCK); } catch { /* raced with another cleaner */ }
-  }
-  return false;   // lost the post-cleanup race to another acquirer
+  if (tryCreateLock()) return true;
+  const verdict = judgeLock(isResumer);
+  if (verdict === 'mine') return true;   // we already hold it
+  if (verdict === 'held') return false;
+  if (verdict === 'gone') return tryCreateLock();   // vanished between wx and read
+  return takeOverStaleLock(isResumer);
 }
 
 export function releaseSingleton() {
@@ -400,10 +448,11 @@ function rescheduleProbe(rec, now = Date.now()) {
       // The agent's own remedy: `unsnooze status` shows this line, and
       // Claude's slash commands mean nothing to a Codex workspace wall.
       const remedy = modelRemedy(getAgent(rec.agent));
-      setStatus(key, 'failed', {
+      const failed = transitionStopEpisode(rec, 'failed', {
         lastError: `model limit still active — ${remedy}`,
         probeCount: probeCount + 1,
       }, { expect: ['stopped'] });
+      if (!failed) return 'stale';
       log(`${key}: model limit still active at probe ceiling — needs a human`);
       notify('unsnooze: model limit needs you ⚠️',
         `${rec.cwd}: still limited after probing — ${remedy}`,
@@ -519,9 +568,17 @@ export async function planFor(rec, {
   mux = resolveRecordMux(rec), matchesLease = leaseMatches,
   fingerprint = workspaceFingerprint, contextTokens = null, now = Date.now(),
   paneFinders = defaultPaneFinders,
+  accountManaged = isAccountManaged,
 } = {}) {
   const agent = getAgent(rec.agent);
   const gates = [];
+  // dispatchOne asks the account gate first, and that check refreshes logins —
+  // a dry run must not spend a refresh token, so say it was not evaluated.
+  const noteAccountGate = () => {
+    if (accountManaged(rec)) {
+      gates.push('managed account: dispatch checks its login and usage window live first — not evaluated here, a preview never refreshes credentials, so the wake may be held');
+    }
+  };
   const base = { key: rec.key, sessionId: rec.sessionId, agent: agent.id, cwd: rec.cwd, status: rec.status, gates };
 
   if (rec.status !== 'stopped') {
@@ -569,10 +626,12 @@ export async function planFor(rec, {
     const ceiling = (rec.detectedAt || now) + FALLBACK_RESET_MS + RESET_MARGIN_MS;
     if (now < ceiling) {
       gates.push('reset time unknown — would probe the pane/transcript before any resume (a cleared banner resumes immediately)');
+      noteAccountGate();
       return { ...base, action: 'probe', at: rec.resetAt };
     }
     gates.push('probe ceiling reached — probing is over, a real resume follows');
   }
+  noteAccountGate();
 
   // Same message precedence and guard evaluation dispatch uses.
   let message = rec.resumeMessage ?? resolveResumeMessage(agent.id);
@@ -815,6 +874,18 @@ async function adoptExistingPane(rec, agent, mux, notifier, paneFinders) {
   return { rec: adopted, mux: bound };
 }
 
+// A held wake used to be silent; log why, but only when the reason changes —
+// the record is re-judged on every tick.
+const accountHoldReasons = new Map();
+
+function noteAccountHold(key, readiness) {
+  const reason = readiness.reason || 'account not ready';
+  if (accountHoldReasons.get(key) === reason) return;
+  accountHoldReasons.set(key, reason);
+  const retry = readiness.retryAt ? `, retry after ${new Date(readiness.retryAt).toISOString()}` : '';
+  log(`${key}: wake held by the account gate (${reason}${retry})`);
+}
+
 // Ordered safety decision. Returns: already-resumed | busy | retry | progress |
 // held | injected | reopen | probe.
 export async function dispatchOne(rec, {
@@ -833,7 +904,11 @@ export async function dispatchOne(rec, {
   // A provider reset timestamp is a prediction, not evidence of quota. In
   // managed mode even manual wakes require a successful live account check.
   const readiness = await accountGate(rec);
-  if (!readiness.ready) return 'held';
+  if (!readiness.ready) {
+    noteAccountHold(key, readiness);
+    return 'held';
+  }
+  accountHoldReasons.delete(key);
   // Wake-message precedence: per-session (`unsnooze message <id> "..."`) →
   // explicit option → per-agent (`resumeMessages.<id>`) → global. Applies to
   // both the live-pane sendText and the argv reopen path.
@@ -964,7 +1039,15 @@ export async function dispatchOne(rec, {
       // after assessment and immediately before the keystroke.
       if (finishIfAgentProgressed(rec, agent)) return 'already-resumed';
       if (!claimStopForResume(rec, agent.id === 'codex' ? resumeMessage : null)) return 'stale';
-      await mux.sendText(rec.pane, resumeMessage);
+      try {
+        await mux.sendText(rec.pane, resumeMessage);
+      } catch (err) {
+        log(`${key}: send failed: ${err.message}`);
+        transitionStopEpisode(rec, 'stopped', {
+          lastError: `send: ${err.message}`,
+        }, { expect: ['resuming'] });
+        return 'retry';
+      }
       log(`${key}: sent continue via ${rec.mux} ${rec.paneOwner ?? '-'}:${rec.pane}`);
       notifyContext();
       return 'injected';
@@ -1108,7 +1191,14 @@ async function reopen(rec, { mux, resolveMux, agent, resumeMessage, selfCmd, not
   if (!resume.messageViaPane) { onDelivered(); return 'reopen'; }
 
   // Wait for the TUI to be ready (input prompt visible), then send the message.
-  const outcome = await awaitReadyAndSend(mux, address.pane, agent, resumeMessage, { context: rebound });
+  let outcome;
+  let sendError = null;
+  try {
+    outcome = await awaitReadyAndSend(mux, address.pane, agent, resumeMessage, { context: rebound });
+  } catch (err) {
+    log(`${key}: send to new pane ${address.pane} failed: ${err.message}`);
+    sendError = err;
+  }
   if (outcome === 'limit') {
     // Limit hadn't actually reset — the fresh session hit it immediately.
     return 'reopen';
@@ -1120,7 +1210,7 @@ async function reopen(rec, { mux, resolveMux, agent, resumeMessage, selfCmd, not
   }
   setStatus(key, 'stopped', {
     attempts: (rec.attempts || 0) + 1,
-    lastError: 'ready timeout',
+    lastError: sendError ? `send: ${sendError.message}` : 'ready timeout',
     verifyRetries: 0, resumeEpisodeAt: null,
   }, { expect: ['resuming'], expectCutoff: cutoff });
   return 'retry';
@@ -1237,7 +1327,15 @@ export async function verifyOne(key, { resolveMux = resolveRecordMux } = {}) {
     if (agent.isBusy?.(text, rec)) return 'pending';
     return recordVerifyRetry(rec, 'waiting for model output after wake');
   }
-  if (d.hit || (agent.menu && agent.menu.isPrompt(text, PANE_SCAN_LINES))) {
+  const bannerOnScreen = d.hit || !!(agent.menu && agent.menu.isPrompt(text, PANE_SCAN_LINES));
+  // The old banner stays in scrollback after a successful wake. Evidence that
+  // the session moved on outranks it: newer parent-context usage, or a busy
+  // footer (a still-limited agent sits idle at its prompt, it does not work).
+  const movedOn = bannerOnScreen && agentProgressedAfterStop(rec, agent);
+  if (bannerOnScreen && !movedOn && isBusy(text, agent.patterns.busyPatterns)) {
+    return recordVerifyRetry(rec, 'verify: agent busy below an old limit banner');
+  }
+  if (bannerOnScreen && !movedOn) {
     // Limit not actually reset — reschedule from the fresh banner.
     // Prefer a dated transcript entry when present so relative/absolute
     // offsets anchor to the banner's own time.
@@ -1391,6 +1489,21 @@ export function routeDispatchOutcome(result, rec, deferCounts, { maxBusyDefers =
   return { verify: result === 'injected' || result === 'reopen', waitBusy: false };
 }
 
+// One record's failure (an unknown multiplexer, a throwing backend) must not
+// abort the tick for the records after it: report it as a retry, which the
+// router charges and backs off like any other failed attempt.
+async function dispatchGuarded(rec, resolveMux) {
+  try {
+    return await dispatchOne(rec, { mux: resolveMux(rec), resolveMux });
+  } catch (err) {
+    log(`${rec.key}: dispatch failed: ${err.message}`);
+    transitionStopEpisode(rec, 'stopped', {
+      lastError: `dispatch: ${err.message}`,
+    }, { expect: ['stopped', 'resuming'] });
+    return 'retry';
+  }
+}
+
 // persistent: never exit on an empty ledger (daemon mode — `unsnooze daemon`,
 // launchd/systemd). watcher: transcript watcher ticked every loop, so GUI
 // sessions are detected without a hook or pane. signal: clean shutdown.
@@ -1450,7 +1563,10 @@ export async function runResumer({
         // Hand-off refused or failed: take the lock back rather than keep
         // resuming unlocked, where a second resumer could dispatch the same
         // record. Idempotent when beforeSpawn never ran — we still hold it.
-        acquireSingleton();
+        if (!acquireSingleton()) {
+          log('another resumer took over during the hand-off — exiting');
+          return 0;
+        }
         updateState(state => { state.resumerPid = process.pid; });
       }
 
@@ -1520,7 +1636,7 @@ export async function runResumer({
 
       const dispatched = [];
       for (const rec of due) {
-        const result = await dispatchOne(rec, { mux: resolveMux(rec), resolveMux });
+        const result = await dispatchGuarded(rec, resolveMux);
         const routed = routeDispatchOutcome(result, rec, deferCounts);
         if (routed.waitBusy) await sleep(BUSY_DEFER_MS);
         if (routed.verify) dispatched.push(rec.key);
@@ -1531,7 +1647,10 @@ export async function runResumer({
       const verifying = [...new Set([...resuming.map(rec => rec.key), ...dispatched])];
       if (verifying.length > 0) {
         await sleep(VERIFY_DELAY_MS);
-        for (const key of verifying) await verifyOne(key, { resolveMux });
+        for (const key of verifying) {
+          try { await verifyOne(key, { resolveMux }); }
+          catch (err) { log(`${key}: verify failed: ${err.message}`); }
+        }
       }
 
       // Prompt queue delivery — strictly AFTER session dispatch/verify above,

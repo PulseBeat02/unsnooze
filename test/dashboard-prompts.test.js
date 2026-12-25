@@ -14,7 +14,7 @@ const DIR = mkdtempSync(join(tmpdir(), 'unsnooze-dashboard-prompts-test-'));
 process.env.UNSNOOZE_STATE_DIR = DIR;
 
 const { applyKey } = await import('../src/dashboard/components/TextInput.js');
-const { PromptsTab, formReduce, initFormState, WHEN_OPTIONS, submitFinal, removeEntry } =
+const { PromptsTab, formReduce, initFormState, WHEN_OPTIONS, submitFinal, removeEntry, isRemovable } =
   await import('../src/dashboard/tabs/PromptsTab.js');
 const { renderToString } = await import('ink');
 const React = (await import('react')).default;
@@ -172,6 +172,66 @@ test('formReduce: BACK from the host-re-entry path step returns to host (not a f
   assert.equal(s.forHost, null);
 });
 
+test('formReduce: remote host, remote path, back to the host step, then "local" keeps the validated local path', () => {
+  let s = initFormState({ path: '/local/proj', agents: ['claude'], hosts: ['gpu'] });
+  s.step = 'host';
+  s = formReduce(s, { type: 'HOST_SELECT', index: 1 });
+  s = formReduce(s, { type: 'HOST_CONFIRM' });
+  s = formReduce(s, { type: 'PATH_SUBMIT', ok: true, value: '/remote/proj' });
+  assert.equal(s.step, 'prompt');
+  assert.equal(s.path, '/remote/proj');
+
+  s = formReduce(s, { type: 'BACK' });   // prompt -> remote path
+  s = formReduce(s, { type: 'BACK' });   // remote path -> host
+  assert.equal(s.step, 'host');
+  assert.equal(s.forHost, null);
+  assert.equal(s.path, '/local/proj', 'leaving the remote path step restores the local directory');
+
+  s = formReduce(s, { type: 'HOST_SELECT', index: 0 });
+  s = formReduce(s, { type: 'HOST_CONFIRM' });
+  assert.equal(s.step, 'prompt');
+  assert.equal(s.forHost, null);
+  assert.equal(s.path, '/local/proj', 'never the remote path, never ""');
+});
+
+test('formReduce: "local" after a remote pick restores the path even when the host step was never left by BACK', () => {
+  let s = initFormState({ path: '/local/proj', agents: ['claude'], hosts: ['gpu'] });
+  s.step = 'host';
+  s = formReduce(s, { type: 'HOST_SELECT', index: 1 });
+  s = formReduce(s, { type: 'HOST_CONFIRM' });
+  assert.equal(s.path, '');
+  s = { ...s, step: 'host', forHost: null, hostIndex: 0 };
+  s = formReduce(s, { type: 'HOST_CONFIRM' });
+  assert.equal(s.path, '/local/proj');
+});
+
+test('formReduce: a newly validated local path replaces the one kept for a host pick', () => {
+  let s = initFormState({ path: '/local/one', agents: ['claude'], hosts: ['gpu'] });
+  s.step = 'host';
+  s = formReduce(s, { type: 'HOST_SELECT', index: 1 });
+  s = formReduce(s, { type: 'HOST_CONFIRM' });
+  s = formReduce(s, { type: 'BACK' });                                        // -> host
+  s = { ...s, step: 'path' };                                                 // user went back to step 1
+  s = formReduce(s, { type: 'PATH_SUBMIT', ok: true, value: '/local/two' });
+  s = { ...s, step: 'host', hostIndex: 0 };
+  s = formReduce(s, { type: 'HOST_CONFIRM' });
+  assert.equal(s.path, '/local/two');
+});
+
+test('formReduce: while an add is in flight, typing and BACK are ignored; an error re-enables the form', () => {
+  let s = { ...initFormState({ path: '/r', agents: ['claude'], hosts: ['gpu'] }), step: 'prompt', forHost: 'gpu', prompt: 'keep me' };
+  s = formReduce(s, { type: 'SUBMIT_START' });
+  assert.equal(s.submitting, true);
+  assert.equal(formReduce(s, { type: 'BACK' }), s);
+  assert.equal(formReduce(s, { type: 'PROMPT_CHANGE', value: 'x' }), s);
+
+  s = formReduce(s, { type: 'SUBMIT_ERROR', error: 'queue add on gpu failed — auth' });
+  assert.equal(s.submitting, false);
+  assert.equal(s.prompt, 'keep me');
+  assert.equal(s.step, 'prompt');
+  assert.equal(formReduce(s, { type: 'BACK' }).step, 'path');
+});
+
 test('formReduce: unknown event types are a no-op', () => {
   const s = initFormState({});
   assert.equal(formReduce(s, { type: 'NOPE' }), s);
@@ -252,19 +312,21 @@ test('submitFinal: "at" mode carries atMs through to queueAddFn', () => {
   assert.equal(queueAddFn.calls[0][0].atMs, 999999);
 });
 
-test('submitFinal: remote branch — closes the form immediately (fire-and-forget), then calls remoteQueueAddFn with the right entry', async () => {
+test('submitFinal: remote branch — keeps the form open while the ssh add runs, closes it on success, with the right entry', async () => {
   let state = initFormState({ path: '/remote/proj', agents: ['claude'], hosts: ['gpu'] });
   state = { ...state, forHost: 'gpu' };
   const setForm = spy();
+  const dispatch = spy();
   const onStatus = spy();
   const hostEntry = { host: '1.2.3.4' };
   const readHostsFn = spy(() => ({ gpu: hostEntry }));
   const remoteQueueAddFn = spy(async () => ({ ok: true, id: 'p-remote01' }));
 
-  submitFinal(state, 'remote thing', { setForm, dispatch: spy(), onRefresh: spy(), onStatus, remoteQueueAddFn, readHostsFn });
+  submitFinal(state, 'remote thing', { setForm, dispatch, onRefresh: spy(), onStatus, remoteQueueAddFn, readHostsFn });
 
-  // Fire-and-forget: the form closes synchronously, before the ssh round trip settles.
-  assert.deepEqual(setForm.calls, [[null]]);
+  // The typed prompt must survive a failure, so nothing closes before the result is known.
+  assert.deepEqual(setForm.calls, []);
+  assert.deepEqual(dispatch.calls, [[{ type: 'SUBMIT_START' }]]);
   assert.equal(remoteQueueAddFn.calls.length, 1);
   assert.equal(remoteQueueAddFn.calls[0][0], 'gpu');
   assert.deepEqual(remoteQueueAddFn.calls[0][1], {
@@ -272,47 +334,117 @@ test('submitFinal: remote branch — closes the form immediately (fire-and-forge
   });
   assert.deepEqual(remoteQueueAddFn.calls[0][2], { entryOrDest: hostEntry });
 
-  await Promise.resolve(); // let the .then() handler run
-  await Promise.resolve();
+  await flush();
+  assert.deepEqual(setForm.calls, [[null]], 'the form closes once the add succeeded');
   assert.equal(onStatus.calls.length, 1);
   assert.match(onStatus.calls[0][0], /queued p-remote01/);
   assert.match(onStatus.calls[0][0], /gpu/);
 });
 
-test('submitFinal: remote branch — a resolved-but-failed result routes into onStatus with the error', async () => {
-  let state = initFormState({ path: '/remote/proj', agents: ['claude'], hosts: ['gpu'] });
-  state = { ...state, forHost: 'gpu' };
+const remoteState = () => ({ ...initFormState({ path: '/remote/proj', agents: ['claude'], hosts: ['gpu'] }), forHost: 'gpu' });
+function flush() { return new Promise(resolve => setImmediate(resolve)); }
+
+test('submitFinal: remote branch — a failed add keeps the form and the typed prompt, with the host and error shown in it', async () => {
+  const setForm = spy();
+  const dispatch = spy();
   const onStatus = spy();
   const remoteQueueAddFn = spy(async () => ({ ok: false, error: 'auth failed' }));
 
-  submitFinal(state, 'remote thing', {
-    setForm: spy(), dispatch: spy(), onRefresh: spy(), onStatus,
+  submitFinal(remoteState(), 'remote thing', {
+    setForm, dispatch, onRefresh: spy(), onStatus,
     remoteQueueAddFn, readHostsFn: spy(() => ({})),
   });
+  await flush();
 
-  await Promise.resolve();
-  await Promise.resolve();
-  assert.equal(onStatus.calls.length, 1);
-  assert.match(onStatus.calls[0][0], /gpu/);
-  assert.match(onStatus.calls[0][0], /auth failed/);
+  assert.equal(setForm.calls.length, 0, 'the form must not close on a failure');
+  assert.equal(dispatch.calls.length, 2);
+  assert.deepEqual(dispatch.calls[0][0], { type: 'SUBMIT_START' });
+  assert.equal(dispatch.calls[1][0].type, 'SUBMIT_ERROR');
+  assert.match(dispatch.calls[1][0].error, /gpu/);
+  assert.match(dispatch.calls[1][0].error, /auth failed/);
+  assert.equal(onStatus.calls.length, 0, 'the form is open, so the error is shown there');
+
+  // Through the reducer the text survives and a new attempt is possible again.
+  let form = { ...remoteState(), prompt: 'remote thing' };
+  form = formReduce(form, dispatch.calls[0][0]);
+  assert.equal(form.submitting, true);
+  form = formReduce(form, dispatch.calls[1][0]);
+  assert.equal(form.submitting, false);
+  assert.equal(form.prompt, 'remote thing');
+  assert.match(form.submitError, /auth failed/);
 });
 
-test('submitFinal: remote branch — a rejected promise (catch path) also routes into onStatus, never throws', async () => {
-  let state = initFormState({ path: '/remote/proj', agents: ['claude'], hosts: ['gpu'] });
-  state = { ...state, forHost: 'gpu' };
-  const onStatus = spy();
+test('submitFinal: remote branch — a rejected promise (catch path) also keeps the form, never throws', async () => {
+  const setForm = spy();
+  const dispatch = spy();
   const remoteQueueAddFn = spy(async () => { throw new Error('connection refused'); });
 
-  assert.doesNotThrow(() => submitFinal(state, 'remote thing', {
-    setForm: spy(), dispatch: spy(), onRefresh: spy(), onStatus,
+  assert.doesNotThrow(() => submitFinal(remoteState(), 'remote thing', {
+    setForm, dispatch, onRefresh: spy(), onStatus: spy(),
     remoteQueueAddFn, readHostsFn: spy(() => ({})),
   }));
+  await flush();
 
-  await Promise.resolve();
-  await Promise.resolve();
+  assert.equal(setForm.calls.length, 0);
+  assert.match(dispatch.calls.at(-1)[0].error, /gpu.*connection refused/);
+
+  const throwsSync = spy(() => { throw new Error('spawn failed'); });
+  const dispatch2 = spy();
+  assert.doesNotThrow(() => submitFinal(remoteState(), 'remote thing', {
+    setForm: spy(), dispatch: dispatch2, onRefresh: spy(), onStatus: spy(),
+    remoteQueueAddFn: throwsSync, readHostsFn: spy(() => ({})),
+  }));
+  await flush();
+  assert.match(dispatch2.calls.at(-1)[0].error, /spawn failed/);
+});
+
+test('submitFinal: remote branch — enter while an add is in flight is ignored (no double add)', async () => {
+  const submittingRef = { current: false };
+  let finish;
+  const remoteQueueAddFn = spy(() => new Promise(resolve => { finish = resolve; }));
+  const options = {
+    setForm: spy(), dispatch: spy(), onRefresh: spy(), onStatus: spy(),
+    remoteQueueAddFn, readHostsFn: spy(() => ({})), submittingRef,
+  };
+
+  submitFinal(remoteState(), 'remote thing', options);
+  submitFinal(remoteState(), 'remote thing', options);
+  assert.equal(remoteQueueAddFn.calls.length, 1);
+
+  finish({ ok: true, id: 'p-once0001' });
+  await flush();
+  assert.equal(submittingRef.current, false);
+  submitFinal(remoteState(), 'again', options);
+  assert.equal(remoteQueueAddFn.calls.length, 2, 'a new add is possible once the first settled');
+});
+
+test('submitFinal: remote branch — a failure that lands after the form was closed is reported through onStatus', async () => {
+  const dispatch = spy();
+  const onStatus = spy();
+  submitFinal(remoteState(), 'remote thing', {
+    setForm: spy(), dispatch, onRefresh: spy(), onStatus,
+    remoteQueueAddFn: spy(async () => ({ ok: false, error: 'timed out' })),
+    readHostsFn: spy(() => ({})), isFormOpen: () => false,
+  });
+  await flush();
   assert.equal(onStatus.calls.length, 1);
-  assert.match(onStatus.calls[0][0], /gpu/);
-  assert.match(onStatus.calls[0][0], /connection refused/);
+  assert.match(onStatus.calls[0][0], /gpu.*timed out/);
+});
+
+test('submitFinal: a throwing local queueAddFn (state lock timeout) keeps the form open with the message', () => {
+  const state = initFormState({ path: '/local/proj', agents: ['claude'], hosts: [] });
+  const setForm = spy();
+  const dispatch = spy();
+  const queueAddFn = spy(() => { throw new Error('state lock timeout'); });
+
+  assert.doesNotThrow(() => submitFinal(state, 'do the thing', {
+    setForm, dispatch, onRefresh: spy(), onStatus: spy(), queueAddFn,
+  }));
+
+  assert.equal(setForm.calls.length, 0);
+  assert.equal(dispatch.calls.length, 1);
+  assert.equal(dispatch.calls[0][0].type, 'SUBMIT_ERROR');
+  assert.match(dispatch.calls[0][0].error, /state lock timeout/);
 });
 
 // -- removeEntry (list-view y/n remove confirmation) -------------------------
@@ -341,7 +473,56 @@ test('removeEntry: queueRemoveFn returning false (already-terminal/unknown id) i
   assert.deepEqual(setConfirmId.calls, [[null]]);
 });
 
+test('removeEntry: a throwing queueRemoveFn (state lock timeout) still clears the confirmation and reports the message', () => {
+  const setConfirmId = spy();
+  const onRefresh = spy();
+  const onStatus = spy();
+  const queueRemoveFn = spy(() => { throw new Error('state lock timeout'); });
+
+  let out;
+  assert.doesNotThrow(() => { out = removeEntry('p-locked', { setConfirmId, onRefresh, onStatus, queueRemoveFn }); });
+
+  assert.equal(out, false);
+  assert.deepEqual(setConfirmId.calls, [[null]]);
+  assert.equal(onStatus.calls.length, 1);
+  assert.match(onStatus.calls[0][0], /p-locked/);
+  assert.match(onStatus.calls[0][0], /state lock timeout/);
+});
+
+test('removeEntry: a false result is reported instead of silently doing nothing', () => {
+  const onStatus = spy();
+  removeEntry('p-done', { setConfirmId: spy(), onRefresh: spy(), onStatus, queueRemoveFn: spy(() => false) });
+  assert.equal(onStatus.calls.length, 1);
+  assert.match(onStatus.calls[0][0], /p-done/);
+
+  const quiet = spy();
+  removeEntry('p-ok', { setConfirmId: spy(), onRefresh: spy(), onStatus: quiet, queueRemoveFn: spy(() => true) });
+  assert.equal(quiet.calls.length, 0);
+});
+
+test('isRemovable: only waiting entries can be cancelled', () => {
+  assert.equal(isRemovable({ status: 'pending' }), true);
+  assert.equal(isRemovable({ status: 'launching' }), true);
+  for (const status of ['delivered', 'failed', 'cancelled']) {
+    assert.equal(isRemovable({ status }), false, status);
+  }
+  assert.equal(isRemovable(undefined), false);
+});
+
 // -- PromptsTab rendering ----------------------------------------------------
+
+test('PromptsTab: the header counts only entries still waiting, not finished rows', () => {
+  const data = [
+    { id: 'p-wait0001', cwd: '/w', agent: 'claude', mode: 'now', status: 'pending', prompt: 'a' },
+    { id: 'p-wait0002', cwd: '/w', agent: 'claude', mode: 'now', status: 'launching', prompt: 'b' },
+    { id: 'p-done0001', cwd: '/w', agent: 'claude', mode: 'now', status: 'delivered', prompt: 'c' },
+    { id: 'p-fail0001', cwd: '/w', agent: 'claude', mode: 'now', status: 'failed', prompt: 'd' },
+    { id: 'p-canc0001', cwd: '/w', agent: 'claude', mode: 'now', status: 'cancelled', prompt: 'e' },
+  ];
+  const out = renderToString(React.createElement(PromptsTab, { data, now: Date.now(), selected: 0 }));
+  assert.match(out, /2 queued prompt\(s\)/);
+  assert.match(out, /p-done0001/, 'finished rows are still listed');
+});
 
 test('PromptsTab: no data yet renders Loading', () => {
   const out = renderToString(React.createElement(PromptsTab, { data: undefined }));

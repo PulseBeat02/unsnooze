@@ -277,7 +277,32 @@ async function terminateChild(child, timeoutMs = 1_500) {
   }
 }
 
-export async function runAccountSupervisor({
+export async function runAccountSupervisor(options = {}) {
+  await superviseAccounts(options);
+  return 0;
+}
+
+// The supervisor an autostart unit (systemd/launchd) keeps alive. The unit's
+// main process must stay in the foreground: a detached supervisor started by
+// `ensure` lives in the unit's cgroup, which systemd kills when the main
+// process exits. Another supervisor holding the claim (started interactively)
+// is waited out and then taken over, never mistaken for "done".
+export async function runForegroundAccountSupervisor({ pollMs = 2_000, signal, ...options } = {}) {
+  const shutdown = shutdownController(signal);
+  const stop = shutdown.controller.signal;
+  try {
+    while (!stop.aborted) {
+      const claimed = await superviseAccounts({ ...options, signal: stop });
+      if (claimed || stop.aborted) break;
+      await pause(pollMs, stop);
+    }
+  } finally { shutdown.cleanup(); }
+  return 0;
+}
+
+// Resolves true when this process held the supervisor claim and has stopped,
+// false when another live supervisor owns it.
+async function superviseAccounts({
   stateDir = STATE_DIR, port,
   instanceId = process.env.UNSNOOZE_ACCOUNT_INSTANCE || randomUUID(),
   heartbeatMs = Number(process.env.UNSNOOZE_ACCOUNT_HEARTBEAT_MS) || ACCOUNT_HEARTBEAT_MS,
@@ -296,7 +321,7 @@ export async function runAccountSupervisor({
     atomicPrivateJson(files.supervisor, self);
     return true;
   });
-  if (!claimed) return 0;
+  if (!claimed) return false;
   const shutdown = shutdownController(signal);
   const { controller } = shutdown;
   let worker = null;
@@ -371,7 +396,7 @@ export async function runAccountSupervisor({
       shutdown.cleanup();
     }
   }
-  return 0;
+  return true;
 }
 
 export async function runAccountWorker({

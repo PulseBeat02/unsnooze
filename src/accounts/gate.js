@@ -2,9 +2,19 @@ import { STATE_DIR } from '../config.js';
 import { readAccounts } from './config.js';
 import { selectRoutingAccount } from './routing.js';
 
+const defaultConfigured = (provider, dir) => !!readAccounts(dir).providers[provider]?.accounts.length;
+
+// Whether the gate below would check this record at all. Pure config read — it
+// never refreshes a login, so `unsnooze preview` can ask it safely.
+export function isAccountManaged(record, { stateDir = STATE_DIR, configuredFn = defaultConfigured } = {}) {
+  try {
+    return ['claude', 'codex', 'agy'].includes(record.agent) && !!configuredFn(record.agent, stateDir);
+  } catch { return true; }
+}
+
 export async function accountResumeGate(record, {
   stateDir = STATE_DIR, selectFn = selectRoutingAccount,
-  configuredFn = (provider, dir) => !!readAccounts(dir).providers[provider]?.accounts.length,
+  configuredFn = defaultConfigured,
 } = {}) {
   try {
     if (!['claude', 'codex', 'agy'].includes(record.agent) || !configuredFn(record.agent, stateDir)) {

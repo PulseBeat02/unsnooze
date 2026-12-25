@@ -71,7 +71,7 @@ export default function SettingsDocsPage() {
                     <tr><td><C>mouse</C></td><td><C>true</C></td><td>Mouse support in the dashboard; toggle live with <C>m</C>. Hold Shift (Option in iTerm2) to select text.</td></tr>
                     <tr><td><C>reapResumed</C></td><td><C>false</C></td><td>Opt-in: auto-close <C>resumed</C> panes idle longer than <C>reapIdleAfter</C>.</td></tr>
                     <tr><td><C>reapIdleAfter</C></td><td><C>604800000</C> (7d)</td><td>Idle age (ms) before an opt-in auto-reap closes a resumed pane.</td></tr>
-                    <tr><td><C>updateCheck</C></td><td><C>true</C></td><td>Daily new-version check — a plain GET to the npm registry, nothing identifying.</td></tr>
+                    <tr><td><C>updateCheck</C></td><td><C>false</C></td><td>Daily new-version check, off by default — a plain GET to the npm registry, nothing identifying. Turn on with <C>unsnooze config set updateCheck on</C>.</td></tr>
                     <tr><td><C>ntfyTopic</C> / <C>ntfyServer</C> / <C>ntfyToken</C> / <C>ntfyPrivacy</C></td><td><C>""</C> / ntfy.sh / <C>""</C> / <C>full</C></td><td>Phone push via <a href="https://ntfy.sh">ntfy</a> — off until a topic is set. See <a href="#notifications">Notifications</a>.</td></tr>
                     <tr><td><C>remoteQueue</C></td><td><C>true</C></td><td>Set <strong>on the host being controlled</strong>: may other hosts queue prompts on this one (<C>prompt add --host &lt;this&gt;</C>)? Off = the queue verbs answer a typed <C>disabled</C> instead of silently dropping. See <a href="/docs/commands/#prompts">Queued prompts</a>.</td></tr>
                   </tbody>

@@ -26,7 +26,7 @@ const configured = () => ({ providers: { claude: { accounts: [{ id: 'test', enab
 // this fixture. It exercises the actual supervisor over real IPC,
 // process exits, private files and an authenticated loopback HTTP endpoint.
 writeFileSync(FIXTURE, `
-import { runAccountSupervisor, runAccountWorker } from ${JSON.stringify(MODULE)};
+import { runAccountSupervisor, runAccountWorker, runForegroundAccountSupervisor } from ${JSON.stringify(MODULE)};
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
@@ -41,6 +41,12 @@ if (role === 'legacy') {
   writeFileSync(join(stateDir, 'legacy.json'), JSON.stringify({pid:process.pid}), {mode:0o600});
   process.on('disconnect', () => process.exit(0));
   process.on('message', m => { if (m?.type === 'unsnooze-stop') process.exit(0); });
+} else if (role === 'foreground') {
+  await runForegroundAccountSupervisor({ stateDir, port, heartbeatMs:40, restartBaseMs:40, restartMaxMs:120,
+    healthGraceMs:2000, healthCheckMs:60, pollMs:100,
+    spawnWorker: opts => start('worker', { UNSNOOZE_ACCOUNT_INSTANCE:opts.instanceId,
+      UNSNOOZE_ACCOUNT_WORKER:opts.workerId, UNSNOOZE_ACCOUNT_SUPERVISOR_PID:String(opts.supervisorPid) }),
+  });
 } else if (role === 'supervisor') {
   await runAccountSupervisor({ stateDir, port, heartbeatMs:40, restartBaseMs:40, restartMaxMs:120,
     healthGraceMs:2000, healthCheckMs:60,
@@ -116,17 +122,22 @@ async function freePort() {
   return port;
 }
 
+function startFixture(role, { stateDir, port, instanceId }) {
+  const child = spawn(process.execPath, [...childArgs, FIXTURE, role], {
+    env: { ...process.env, UNSNOOZE_STATE_DIR: stateDir, UNSNOOZE_ROUTER_PORT: String(port),
+      ...(instanceId ? { UNSNOOZE_ACCOUNT_INSTANCE: instanceId } : {}),
+      UNSNOOZE_CLAUDE_DIR: join(DIR, 'empty-claude'),
+      UNSNOOZE_CODEX_DIR: join(DIR, 'empty-codex'), UNSNOOZE_UPDATE_CHECK: '0', UNSNOOZE_NOTIFICATIONS: 'off' },
+    stdio: ['ignore', 'ignore', 'inherit'],
+  });
+  children.push(child);
+  return child;
+}
+
 function fixtureSpawner(count) {
-  return ({ stateDir, port, instanceId }) => {
+  return options => {
     count.value++;
-    const child = spawn(process.execPath, [...childArgs, FIXTURE, 'supervisor'], {
-      env: { ...process.env, UNSNOOZE_STATE_DIR: stateDir, UNSNOOZE_ROUTER_PORT: String(port),
-        UNSNOOZE_ACCOUNT_INSTANCE: instanceId, UNSNOOZE_CLAUDE_DIR: join(DIR, 'empty-claude'),
-        UNSNOOZE_CODEX_DIR: join(DIR, 'empty-codex'), UNSNOOZE_UPDATE_CHECK: '0', UNSNOOZE_NOTIFICATIONS: 'off' },
-      stdio: ['ignore', 'ignore', 'inherit'],
-    });
-    children.push(child);
-    return child;
+    return startFixture('supervisor', options);
   };
 }
 
@@ -325,6 +336,50 @@ test('fresh heartbeat and OS birth identity are both required before trusting he
   write('account-supervisor.json', { ...owner, heartbeatAt: now - 60_000 });
   assert.equal((await accountDaemonStatus(options)).healthy, false);
   assert.equal(requested, 1);
+});
+
+// What an autostart unit's `unsnooze daemon` runs: it must stay the unit's main process.
+test('a foreground supervisor stays alive while healthy and stops cleanly on SIGTERM', async t => {
+  const stateDir = join(DIR, 'foreground');
+  const port = await freePort();
+  t.after(() => stopAccountDaemon({ stateDir }));
+  const child = startFixture('foreground', { stateDir, port });
+  const healthy = await until(async () => {
+    const status = await accountDaemonStatus({ stateDir });
+    return status.healthy && status;
+  });
+  assert.equal(healthy.supervisorPid, child.pid, 'the foreground process is the supervisor');
+  await sleep(500);
+  assert.equal(child.exitCode, null, 'it does not exit once the worker is up');
+  assert.equal((await accountDaemonStatus({ stateDir })).healthy, true);
+
+  child.kill('SIGTERM');
+  const [code] = await once(child, 'exit');
+  assert.equal(code, 0);
+  assert.equal((await accountDaemonStatus({ stateDir })).healthy, false);
+  assert.equal(existsSync(join(stateDir, 'account-supervisor.json')), false);
+});
+
+test('a foreground supervisor waits for the supervisor that owns the claim, then takes over', async t => {
+  const stateDir = join(DIR, 'foreground-wait');
+  const port = await freePort();
+  t.after(() => stopAccountDaemon({ stateDir }));
+  const first = await ensureAccountDaemon({ stateDir, port, readAccounts: configured,
+    spawnSupervisor: fixtureSpawner({ value: 0 }) });
+  const waiting = startFixture('foreground', { stateDir, port });
+  await sleep(600);
+  assert.equal(waiting.exitCode, null, 'returning 0 here would make the unit restart in a loop');
+  assert.equal((await accountDaemonStatus({ stateDir })).supervisorPid, first.supervisorPid);
+
+  assert.equal((await stopAccountDaemon({ stateDir })).stopped, true);
+  const taken = await until(async () => {
+    const status = await accountDaemonStatus({ stateDir });
+    return status.healthy && status.supervisorPid === waiting.pid && status;
+  }, 12_000);
+  assert.ok(taken);
+
+  waiting.kill('SIGTERM');
+  await once(waiting, 'exit');
 });
 
 test('health timeout is a total deadline even when a listener keeps sending data', async () => {

@@ -11,7 +11,8 @@
 
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, existsSync, readFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -199,6 +200,39 @@ test('a failed hand-off takes the lock back rather than running unlocked', async
   assert.equal(spawner.calls.length, 1, 'it tried exactly once');
   assert.ok(lockAtTick.length > 1, 'the loop kept running after the failed hand-off');
   assert.equal(lockAtTick[1], String(process.pid), 'the lock was reclaimed, not abandoned');
+});
+
+test('a failed hand-off that finds another resumer holding the lock stands down', async () => {
+  reset();
+  seedPendingStop();
+  // A live process whose command line reads as a resumer: the holder that slipped
+  // in between our release and our re-acquire.
+  const rival = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', '--', 'unsnooze', '_resumer'], {
+    stdio: 'ignore',
+  });
+  try {
+    const spawner = () => {
+      writeFileSync(RESUMER_LOCK, String(rival.pid));
+      throw new Error('ENOENT');
+    };
+    let ticks = 0;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 30_000);   // safety net only
+    const versionSkewed = () => { ticks += 1; return true; };
+
+    const code = await runResumer({ pollInterval: 5, signal: ctrl.signal, spawner, versionSkewed });
+    clearTimeout(timer);
+
+    assert.equal(code, 0);
+    assert.equal(ticks, 1, 'it stood down instead of running another tick unlocked');
+    assert.equal(readFileSync(RESUMER_LOCK, 'utf-8'), String(rival.pid), 'the rival keeps its lock');
+    assert.notEqual(readState().resumerPid, process.pid, 'and we do not claim resumerPid');
+    const logged = readFileSync(join(DIR, 'unsnooze.log'), 'utf-8');
+    assert.match(logged, /another resumer took over during the hand-off/);
+  } finally {
+    rival.kill('SIGKILL');
+    rmSync(RESUMER_LOCK, { force: true });
+  }
 });
 
 test('the daemon does not self-respawn — launchd/systemd own its restart', async () => {
