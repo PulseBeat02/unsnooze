@@ -17,7 +17,7 @@ const CMDS = [
   ['unsnooze doctor', <>install health check, with <code className="chip">--fix</code></>],
   ['unsnooze logs -f', <>what unsnooze has been doing, live</>],
   ['unsnooze report', <>capture a pane to report an undetected banner — how experimental adapters get good</>],
-  ['unsnooze update', <>update unsnooze itself (a daily registry check tells you when)</>],
+  ['unsnooze update', <>update unsnooze itself (turn on updateCheck for a daily registry check)</>],
   ['unsnooze uninstall', <>remove every change it made (<code className="chip">--purge</code> for state too)</>],
 ];
 

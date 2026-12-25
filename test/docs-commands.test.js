@@ -28,12 +28,15 @@ function pages(dir) {
   });
 }
 
+// core.autocrlf checks pages out with CRLF, but their template literals still mean LF.
+const readPage = file => readFileSync(file, 'utf-8').replace(/\r\n/g, '\n');
+
 // { file, title, copied } for every Shell block.
 function shellBlocks() {
   const out = [];
   const re = /<Shell title="([^"]*)"(?:\s+examples=\{\[([^\]]*)\]\})?>\{`([\s\S]*?)`\}<\/Shell>/g;
   for (const file of pages(join(ROOT, 'website', 'app', 'docs'))) {
-    const src = readFileSync(file, 'utf-8');
+    const src = readPage(file);
     for (const m of src.matchAll(re)) {
       const examples = m[2] ? [...m[2].matchAll(/'([^']*)'/g)].map(x => x[1]) : [];
       const copied = shellCommands(m[3], { examples });
@@ -80,7 +83,7 @@ for (const { file, title, copied } of blocks) {
 }
 
 test('the commands page shows exactly what `unsnooze help` prints', () => {
-  const page = readFileSync(join(ROOT, 'website', 'app', 'docs', 'commands', 'page.jsx'), 'utf-8');
+  const page = readPage(join(ROOT, 'website', 'app', 'docs', 'commands', 'page.jsx'));
   const shown = page.match(/<Shell title="unsnooze help">\{`([\s\S]*?)`\}<\/Shell>/);
   assert.ok(shown, 'the help block is on the commands page');
 

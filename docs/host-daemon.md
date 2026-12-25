@@ -135,7 +135,11 @@ Claude Docs, usage display) need the claude.ai login and may not work on a route
    `date` and note when step 3 ran.
 4. **Start the host** (no effect on the devbox yet). First check the time left: `date` against the step 3 time,
    and the access token's remaining validity in the devbox's `credentials/codex-*.json` (`expiresAt`, in ms).
-   If less than a few hours remain, repeat step 3 instead of continuing.
+   If less than a few hours remain, do not start the host. Step 3 cannot simply be repeated: it refuses a Codex
+   token with less than 24 h left, and the devbox refreshes only within 30 s of expiry, so you cannot force it.
+   Let the token run out and let the devbox refresh it on its next Codex request or usage read (this can take
+   hours). Check that `expiresAt` in `credentials/codex-*.json` jumped forward, then repeat step 3; until that
+   refresh it refuses.
    Also check that the devbox did not refresh the login since the import: the import script appends one line
    per file to `/var/lib/unsnooze-vault/import-stamps`, so take the newest line for each file and compare it
    with the devbox file, for example
@@ -162,25 +166,46 @@ Claude Docs, usage display) need the claude.ai login and may not work on a route
 
 ## Rollback
 
-One order, at any point after step 5 (before or after step 7). The host may have refreshed the Codex login
-since the import, and refresh tokens rotate, so the host stops first and the devbox gets the newest copy
-before it routes locally again:
+Run `unsnooze accounts remote status` in the devbox to pick the case.
 
-1. Stop the host, so nothing refreshes any more:
+### Abandoned after step 4, before step 5
+
+Only if it prints `Remote account mode is off.` (if it says on, even after a step 5 that failed, use the next
+case). The devbox never routed through the host, so its own login files are the ones to keep. Do only item 2 of
+the list below (stop the host), right away, and export nothing: an export would overwrite the devbox's logins with
+the host's older copies. Repeat step 3 before any new attempt. If the window step 3 checked had already passed
+when you stopped the host, it may have refreshed the Codex login; if the devbox's login then fails, log in to Codex
+again in the devbox.
+
+### After step 5 (before or after step 7)
+
+The host may have refreshed the Codex login since the import, and refresh tokens rotate, so the host stops first
+and the devbox gets the newest copy before it routes locally again. Keep this order:
+
+1. Only if step 8 was done, move host root Claude off the host first. Work from a plain shell, not from a host
+   Claude session routed through the service: that session fails as soon as the host stops. Stop sourcing
+   `claude-host-env.sh` in the host launcher, `unset ANTHROPIC_BASE_URL CLAUDE_CODE_OAUTH_TOKEN` in your shell,
+   restart host Claude and log in again with `/login`. Do not restore a saved `.credentials.json` (from the vault
+   or a copy): its refresh token may be spent, and two holders of one login can spend each other's.
+2. Stop the host, so nothing refreshes any more:
    `systemctl disable --now unsnooze-host-devbox.socket unsnooze-host-local.socket` and
    `systemctl stop unsnooze-host.service`. Confirm that all three are down:
    `systemctl is-active unsnooze-host-devbox.socket unsnooze-host-local.socket unsnooze-host.service`
    must print `inactive` three times.
-2. Export the logins over the devbox files: `unsnooze-host-vault export <name> /srv/data/apps/devbox/home/.unsnooze/credentials/<name>`
-   for the Codex file (and for the Claude token if step 7 removed it), then `chown 2000:2000` and `chmod 600` on
-   each. Skip the Codex export only if you have confirmed that the host's copy is unchanged since the import:
-   export it to a scratch file and `cmp` it with the devbox file.
-3. `unsnooze accounts remote disable` in the devbox. It restores the local references from
+3. Export the logins over the devbox files: always the Codex file, and the Claude token if step 7 removed it.
+   `/usr/local/lib/unsnooze-host/unsnooze-host-vault status` lists the names (nothing is put on PATH, so use the
+   full path). For each:
+   `/usr/local/lib/unsnooze-host/unsnooze-host-vault export <name> /srv/data/apps/devbox/home/.unsnooze/credentials/<name>`,
+   then `chown 2000:2000` and `chmod 600` on it.
+4. Copy the affinity records back, so chained Codex sessions keep their account (skip if
+   `/var/lib/unsnooze/affinity/` has no `.json` files). This must come before item 5: local routing refuses a
+   chained request with no record, and rejects a record the devbox user does not own.
+   `install -d -o 2000 -g 2000 -m 700 /srv/data/apps/devbox/home/.unsnooze/affinity` and then
+   `install -o 2000 -g 2000 -m 600 /var/lib/unsnooze/affinity/*.json /srv/data/apps/devbox/home/.unsnooze/affinity/`
+5. `unsnooze accounts remote disable` in the devbox. It restores the local references from
    `accounts.pre-remote.json` and removes `accounts-remote.json`; routing is local on the next request.
    Do not delete `accounts-remote.json` by hand: that switches routing back but leaves the `remote` references
    in `accounts.json`, which no local code can read a login from.
-
-Copy `/var/lib/unsnooze/affinity/*.json` back to the devbox if chained Codex sessions must keep their account.
 
 ## Risks
 

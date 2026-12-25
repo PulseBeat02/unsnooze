@@ -1040,13 +1040,10 @@ export async function verifyOne(key, { resolveMux = resolveRecordMux } = {}) {
   }
   const d = detectLimit(text, PANE_SCAN_LINES, agent.patterns);
   const bannerOnScreen = d.hit || !!(agent.menu && agent.menu.isPrompt(text, PANE_SCAN_LINES));
-  // The old banner stays in scrollback after a successful wake. Evidence that
-  // the session moved on outranks it: newer parent-context usage, or a busy
-  // footer (a still-limited agent sits idle at its prompt, it does not work).
+  /* The old banner stays in scrollback after a successful wake: newer parent-context usage or a busy footer
+     (a still-limited agent sits idle) outranks it. Busy is not a failed verification, so nothing is counted. */
   const movedOn = bannerOnScreen && claudeProgressedAfterStop(rec, agent);
-  if (bannerOnScreen && !movedOn && isBusy(text, agent.patterns.busyPatterns)) {
-    return recordVerifyRetry(rec, 'verify: agent busy below an old limit banner');
-  }
+  if (bannerOnScreen && !movedOn && isBusy(text, agent.patterns.busyPatterns)) return 'pending';
   if (bannerOnScreen && !movedOn) {
     // Limit not actually reset — reschedule from the fresh banner.
     // Prefer a dated transcript entry when present so relative/absolute

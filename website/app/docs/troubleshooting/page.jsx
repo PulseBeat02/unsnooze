@@ -180,10 +180,12 @@ export default function TroubleshootingDocsPage() {
                 session) when a wake will be expensive.</p>
 
               <h3>How do I update?</h3>
-              <p><C>unsnooze update</C> (or <C>npm i -g unsnooze</C>). The version check is off by
-                default. Turn it on with <C>unsnooze config set updateCheck on</C> and unsnooze checks
-                npm at most once a day and tells you when a newer version exists; after updating,
-                the next command shows what's new.</p>
+              <p><C>unsnooze update</C>. It updates from the fork's git checkout
+                (<C>~/projects/unsnooze</C>, or <C>UNSNOOZE_FORK_REPO</C>), not from the npm registry.
+                The version check is off by default.
+                Turn it on with <C>unsnooze config set updateCheck on</C> and unsnooze checks npm at
+                most once a day and tells you when a newer version exists; after updating, the next
+                command shows what's new.</p>
             </section>
 
             <section className="doc-sec" id="security">

@@ -1545,18 +1545,24 @@ export function installStatuslineShim({
 
     // An older shim command: keep the original it chained, replace the command.
     const legacy = ENV_PREFIXED_COMMAND.exec(originalCmd);
+    // Save the original before the new command drops the env var; a throw leaves settings.json as it was.
     if (legacy && !existsSync(metaPath)) {
+      let original;
       try {
-        mkdirSync(shimDir, { recursive: true });
-        writeFileSync(metaPath, JSON.stringify({ command: JSON.parse(legacy[1]), at: Date.now() }, null, 2),
-          { mode: 0o600 });
-      } catch { /* the shim falls back to the env var until the next install */ }
+        original = JSON.parse(legacy[1]);
+      } catch (exception) {
+        const message = `UNSNOOZE_STATUSLINE_ORIG in ${settingsPath} cannot be read (${exception.message}); fix that statusLine command and run this again!`;
+        throw new Error(message);
+      }
+      mkdirSync(shimDir, { recursive: true });
+      writeFileSync(metaPath, JSON.stringify({ command: original, at: Date.now() }, null, 2), { mode: 0o600 });
     }
     settings.statusLine = {
       ...(existing && typeof existing === 'object' ? existing : {}),
       type: 'command',
       command,
     };
+    backupOnce(settingsPath);
     writeSettingsFile(settingsPath, settings);
     return { ok: true, already: true, upgraded: true, scriptPath };
   }

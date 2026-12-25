@@ -238,7 +238,7 @@ function Dashboard({ initialTab = 'status' } = {}) {
 
   // Fire-and-forget: remote resume/cancel act on marks only (the remote's
   // own daemon does the typing under its own gates — see src/fleet.js).
-  // Result surfaces in the header error slot like any other dashboard error.
+  // Result surfaces as a notice, which outlives the 1 s status refresh.
   const handleFleetAction = useCallback((verb) => {
     const rows = flattenFleetStopped(fleetData);
     if (rows.length === 0) return;
@@ -252,12 +252,12 @@ function Dashboard({ initialTab = 'status' } = {}) {
     // a bare dest string loses those fields.
     remoteAction(host, entry || dest, verb, session.key)
       .then((res) => {
-        setErr(res.ok
+        showNotice(res.ok
           ? `fleet: ${verb} ${host}/${id8} ok`
           : `fleet: ${verb} ${host}/${id8} failed — ${res.error}`);
       })
-      .catch((e) => setErr(`fleet: ${verb} ${host}/${id8} failed — ${e.message}`));
-  }, [fleetData, selected]);
+      .catch((e) => showNotice(`fleet: ${verb} ${host}/${id8} failed — ${e.message}`));
+  }, [fleetData, selected, showNotice]);
 
   useInput((input, key) => {
     if (isMouseNoise(input)) return;   // leaked SGR fragments are not keys
