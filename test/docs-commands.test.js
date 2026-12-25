@@ -10,6 +10,7 @@ import { mkdtempSync, rmSync, readFileSync, readdirSync, statSync, existsSync } 
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { spawnSync } from 'node:child_process';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const DIR = mkdtempSync(join(tmpdir(), 'unsnooze-docs-commands-'));
@@ -77,6 +78,18 @@ for (const { file, title, copied } of blocks) {
     }
   });
 }
+
+test('the commands page shows exactly what `unsnooze help` prints', () => {
+  const page = readFileSync(join(ROOT, 'website', 'app', 'docs', 'commands', 'page.jsx'), 'utf-8');
+  const shown = page.match(/<Shell title="unsnooze help">\{`([\s\S]*?)`\}<\/Shell>/);
+  assert.ok(shown, 'the help block is on the commands page');
+
+  const result = spawnSync(process.execPath, [join(ROOT, 'bin', 'unsnooze.js'), 'help'], {
+    encoding: 'utf-8', env: { ...process.env, UNSNOOZE_STATE_DIR: DIR },
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(shown[1].trim(), result.stdout.trim());
+});
 
 test('copy keys leave out placeholders and sample values', () => {
   const all = blocks.flatMap(b => b.copied);

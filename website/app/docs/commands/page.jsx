@@ -47,6 +47,9 @@ export default function CommandsDocsPage() {
               <Shell title="unsnooze help">{`unsnooze — wakes every limit-stopped AI coding session when the limit resets
 
 Usage:
+  unsnooze accounts <command>     import, add, list, enable, disable, switch, pin, unpin, policy
+  unsnooze daemon ensure          start/check supervised routing and quota recovery
+  unsnooze daemon status|stop     inspect or stop the managed daemon
   unsnooze [claude args...]        run claude under limit-watch (default)
   unsnooze _run <agent> [args...]  run a specific agent CLI under limit-watch
   unsnooze status                  list tracked sessions + reset countdowns

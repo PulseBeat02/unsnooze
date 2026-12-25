@@ -5,6 +5,7 @@
 import {
   mkdirSync, readFileSync, writeFileSync, renameSync, existsSync,
   readdirSync, statSync, openSync, readSync, closeSync,
+  unlinkSync, chmodSync, copyFileSync,
 } from 'node:fs';
 import { join, dirname, basename, sep } from 'node:path';
 import {
@@ -91,6 +92,11 @@ export function reconstructWindowStart(samples, {
     const gap = sorted[i - 1].at - sorted[i].at;
     if (gap >= maxIdleMs) break;
     start = sorted[i].at;
+  }
+  // Continuous work never shows an idle gap, so the chain can reach back past
+  // one window; step forward in whole windows so `used` covers at most one.
+  if (Number.isFinite(windowMs) && windowMs > 0) {
+    start += Math.floor((now - start) / windowMs) * windowMs;
   }
   return start;
 }
@@ -381,7 +387,14 @@ export function calibrationKey(agent, limitType, pool = null) {
 // Extractors (shared by watcher tick + cold tail-read)
 // ---------------------------------------------------------------------------
 
-export function extractClaudeUsage(line) {
+// True for a transcript under a `subagents` directory (either separator).
+export function isSubagentTranscript(path) {
+  return typeof path === 'string' && /(^|[\\/])subagents[\\/]/.test(path);
+}
+
+// `allowSidechain` is for subagents/agent-*.jsonl, where Claude Code flags
+// every line isSidechain: that file is the only copy of those turns we read.
+export function extractClaudeUsage(line, { allowSidechain = false } = {}) {
   if (!line || !line.trim()) return null;
   let entry;
   try { entry = JSON.parse(line); } catch { return null; }
@@ -389,7 +402,7 @@ export function extractClaudeUsage(line) {
   // Parent transcripts occasionally embed sidechain usage; those turns also
   // live under subagents/agent-*.jsonl. Counting both double-counts the
   // account pool (same rule as sessions.lastUsageTokens).
-  if (entry.isSidechain === true) return null;
+  if (entry.isSidechain === true && allowSidechain !== true) return null;
   // Model lives on message.model in current Claude Code transcripts; top-level
   // entry.model is often null (verified on-disk 2026-07-16).
   const model = entry.message?.model || entry.model || null;
@@ -406,6 +419,9 @@ export function extractClaudeUsage(line) {
     weighted: w,
     model,
     modelPool: modelPool(model),
+    // One response is written as one line per content block, all repeating
+    // the same message.id and usage; the id lets consumers count it once.
+    id: entry.message?.id || null,
     raw: {
       input: u.input_tokens || 0,
       output: u.output_tokens || 0,
@@ -437,14 +453,46 @@ export function recordExactPctSample(store, exactClaude, { now = Date.now(), kee
   return store;
 }
 
+const WINDOW_MATCH_TOLERANCE_MS = 60_000;
+
+// Points of the window the newest point belongs to: the same resets_at (within
+// a minute) and nothing from before the last drop in pct, which is a roll.
+function currentWindowPoints(pts) {
+  const last = pts[pts.length - 1];
+  let sameWindow = pts;
+  if (last.resetsAtMs) {
+    sameWindow = pts.filter(p => !p.resetsAtMs
+      || Math.abs(p.resetsAtMs - last.resetsAtMs) <= WINDOW_MATCH_TOLERANCE_MS);
+  }
+  let from = 0;
+  for (let i = sameWindow.length - 1; i > 0; i--) {
+    if (sameWindow[i].pct < sameWindow[i - 1].pct) { from = i; break; }
+  }
+  return sameWindow.slice(from);
+}
+
+// Clamp an ETA band to the time left before `resetsAtMs`. When the unclamped
+// low end already lands at or past the reset, the window rolls before the wall
+// can be hit: the band is kept (clamped) but flagged `resetsFirst` so the
+// warn engine does not treat the clamped value as an imminent wall.
+export function clampEtaToReset(eta, resetsAtMs, now) {
+  if (!eta || !resetsAtMs || now >= resetsAtMs) return eta;
+  const until = resetsAtMs - now;
+  const clamped = { loMs: Math.min(eta.loMs, until), hiMs: Math.min(eta.hiMs, until) };
+  if (eta.resetsFirst === true || eta.loMs >= until) clamped.resetsFirst = true;
+  return clamped;
+}
+
 export function pctSpaceEta(history, {
   now = Date.now(),
   minSpanMs = USAGE_BURN_MIN_COVERAGE_MS,
 } = {}) {
-  const pts = (history || [])
+  const sorted = (history || [])
     .filter(h => Number.isFinite(h.at) && Number.isFinite(h.pct) && h.at <= now)
     .sort((a, b) => a.at - b.at);
-  if (pts.length < 2) return { warmingUp: true, idle: false, burnPerMin: null, eta: null };
+  if (sorted.length < 2) return { warmingUp: true, idle: false, burnPerMin: null, eta: null };
+  const pts = currentWindowPoints(sorted);
+  if (pts.length < 2) return { warmingUp: true, idle: false, burnPerMin: null, eta: null, activeMin: 0 };
   const first = pts[0];
   const last = pts[pts.length - 1];
   const dtMs = last.at - first.at;
@@ -459,12 +507,9 @@ export function pctSpaceEta(history, {
   const pctPerMin = dPct / dtMin;
   const remain = Math.max(0, 100 - last.pct);
   const mins = remain / pctPerMin;
-  let eta = { loMs: mins * 60_000 * 0.85, hiMs: mins * 60_000 * 1.15 };
   // Cross-check against resets_at — never pin ETA past window roll.
-  if (last.resetsAtMs && now < last.resetsAtMs) {
-    const until = last.resetsAtMs - now;
-    eta = { loMs: Math.min(eta.loMs, until), hiMs: Math.min(eta.hiMs, until) };
-  }
+  const eta = clampEtaToReset(
+    { loMs: mins * 60_000 * 0.85, hiMs: mins * 60_000 * 1.15 }, last.resetsAtMs, now);
   return {
     warmingUp: false,
     idle: false,
@@ -573,6 +618,15 @@ export function seedUsageFromSamples(samples, { now = Date.now(), keepMs = 6 * 3
   return samples.filter(s => Number.isFinite(s.at) && s.at >= cut);
 }
 
+// The samples a window for `pool` is measured over: that pool's own, or every
+// sample when there is no pool (or none of its samples). Calibration records
+// its ceiling from this set, so the report must compare against the same one.
+function samplesForPool(samples, pool) {
+  if (!pool) return samples;
+  const poolSamples = samples.filter(s => s.modelPool === pool);
+  return poolSamples.length > 0 ? poolSamples : samples;
+}
+
 // Build a calibration sample at stop time WITHOUT writing. Caller applies it
 // inside the same updateState as the stop upsert (see upsertSession `{ after }`).
 // Falls back to a cold mtime-filtered tail-read when the daemon store is empty
@@ -603,10 +657,7 @@ export function prepareCalibrationSample({
   }
   // Prefer pool-scoped sum on Max (Opus/Sonnet separate buckets).
   const pool = poolHint || dominantModelPool(storeSamples);
-  const poolSamples = pool
-    ? storeSamples.filter(s => s.modelPool === pool)
-    : storeSamples;
-  const useSamples = poolSamples.length > 0 ? poolSamples : storeSamples;
+  const useSamples = samplesForPool(storeSamples, pool);
 
   const windowStart = reconstructWindowStart(useSamples, {
     now,
@@ -670,6 +721,8 @@ export function resolveClaudeResetAnchor({
     if (!['stopped', 'resuming'].includes(s.status)) continue;
     if (s.limitType && s.limitType !== '5h' && s.limitType !== 'unknown') continue;
     if (!Number.isFinite(s.resetAt)) continue;
+    // A fallback resetAt is the next probe time, not a window reset.
+    if (!s.resetSource || s.resetSource === 'fallback') continue;
     // resetAt in ledger includes RESET_MARGIN_MS — peel ~60s for window math.
     const raw = s.resetAt - 60_000;
     if (raw <= now - 60_000) continue;
@@ -680,7 +733,7 @@ export function resolveClaudeResetAnchor({
   if (best) {
     return {
       resetAtMs: best.rawReset,
-      source: best.resetSource || 'banner',
+      source: best.resetSource,
       windowMs: 5 * 3_600_000,
     };
   }
@@ -715,6 +768,10 @@ export function buildUsageReport({
 } = {}) {
   const agents = [];
   const ewmaOut = { ...ewma };
+  // The dashboard hands over the daemon's samples plus a cold scan of the same
+  // transcripts; count each response once whoever calls.
+  claudeSamples = mergeSamples(claudeSamples);
+  exactClaude = liveExactClaude(exactClaude, now);
 
   // --- Claude ---
   {
@@ -792,13 +849,7 @@ export function buildUsageReport({
         }
       }
       // Cross-check ETA against resets_at
-      if (etaFinal && anchor.resetAtMs && now < anchor.resetAtMs) {
-        const until = anchor.resetAtMs - now;
-        etaFinal = {
-          loMs: Math.min(etaFinal.loMs, until),
-          hiMs: Math.min(etaFinal.hiMs, until),
-        };
-      }
+      etaFinal = clampEtaToReset(etaFinal, anchor.resetAtMs, now);
       return {
         label,
         pool: pool || null,
@@ -812,11 +863,17 @@ export function buildUsageReport({
     };
 
     if (multiBucket) {
+      // The exact % is account-level: give it a combined line of its own.
+      if (Number.isFinite(exactClaude?.fiveHour?.used_percentage)) {
+        windows.push(buildClaudeWindow('5h', claudeSamples, null));
+      }
       for (const [pool, ss] of significant) {
         windows.push(buildClaudeWindow(`5h/${pool}`, ss, pool));
       }
     } else {
-      windows.push(buildClaudeWindow('5h', claudeSamples, dominantModelPool(claudeSamples)));
+      // Same sample set as the calibration ring recorded for this pool.
+      const pool = dominantModelPool(claudeSamples);
+      windows.push(buildClaudeWindow('5h', samplesForPool(claudeSamples, pool), pool));
     }
 
     // Weekly: info-only (no ETA in MVP)
@@ -890,10 +947,7 @@ export function buildUsageReport({
           }
         }
         // Cross-check: don't pin ETA past resets_at
-        if (eta && w.resetsAtMs && now < w.resetsAtMs) {
-          const untilReset = w.resetsAtMs - now;
-          eta = { loMs: Math.min(eta.loMs, untilReset), hiMs: Math.min(eta.hiMs, untilReset) };
-        }
+        eta = clampEtaToReset(eta, w.resetsAtMs, now);
         windows.push({
           label,
           ladder: ladderUsage({ exactPct: pct }),
@@ -1148,14 +1202,15 @@ export function collectClaudeSamples({
       match,
       onCandidate(path) {
         onFile?.(path);
+        const allowSidechain = isSubagentTranscript(path);
         for (const line of tailLines(path)) {
-          const s = extractClaudeUsage(line);
+          const s = extractClaudeUsage(line, { allowSidechain });
           if (s && s.at >= cut) samples.push(s);
         }
       },
     });
   }
-  return samples;
+  return dedupeSamplesById(samples);
 }
 
 export function collectCodexSamples({
@@ -1184,6 +1239,22 @@ export function collectCodexSamples({
   return samples;
 }
 
+// A window whose own resets_at has passed has ended: its percentage is history.
+function dropEndedWindow(win, now) {
+  if (!win || typeof win !== 'object') return null;
+  const resetsAtMs = normalizeResetsAtMs(win.resets_at);
+  return resetsAtMs != null && resetsAtMs <= now ? null : win;
+}
+
+// An exact reading with the windows that have already ended removed; null when
+// nothing live is left.
+export function liveExactClaude(exactClaude, now = Date.now()) {
+  if (!exactClaude) return null;
+  const fiveHour = dropEndedWindow(exactClaude.fiveHour, now);
+  const sevenDay = dropEndedWindow(exactClaude.sevenDay, now);
+  return fiveHour || sevenDay ? { fiveHour, sevenDay } : null;
+}
+
 export function readExactClaudeFromStatusline({
   dir = USAGE_STATUSLINE_DIR,
   maxAgeMs = 15 * 60_000,
@@ -1201,16 +1272,43 @@ export function readExactClaudeFromStatusline({
       const data = JSON.parse(readFileSync(path, 'utf-8'));
       const rl = data?.rate_limits || data;
       if (!rl || typeof rl !== 'object') continue;
+      // A drop that carries no live window (a session with no rate limits yet,
+      // or a window that has ended) must not shadow a valid one from another.
+      const fiveHour = dropEndedWindow(rl.five_hour || rl.fiveHour || null, now);
+      const sevenDay = dropEndedWindow(rl.seven_day || rl.sevenDay || null, now);
+      if (!fiveHour && !sevenDay) continue;
       if (!best || st.mtimeMs > best.mtime) {
-        best = {
-          mtime: st.mtimeMs,
-          fiveHour: rl.five_hour || rl.fiveHour || null,
-          sevenDay: rl.seven_day || rl.sevenDay || null,
-        };
+        best = { mtime: st.mtimeMs, fiveHour, sevenDay };
       }
     } catch { /* skip bad drop files */ }
   }
   return best ? { fiveHour: best.fiveHour, sevenDay: best.sevenDay } : null;
+}
+
+const DROP_MAX_AGE_MS = 24 * 3_600_000;
+const DROP_PRUNE_INTERVAL_MS = 3_600_000;
+let lastDropPruneAt = 0;
+
+// The shim leaves one usage-<session>.json per Claude session and nothing else
+// removes them; only the last 15 minutes are ever read.
+export function pruneStatuslineDrops({
+  dir = USAGE_STATUSLINE_DIR,
+  now = Date.now(),
+  maxAgeMs = DROP_MAX_AGE_MS,
+} = {}) {
+  let removed = 0;
+  let entries;
+  try { entries = readdirSync(dir); } catch { return 0; }
+  for (const name of entries) {
+    if (!name.startsWith('usage-') || !name.endsWith('.json')) continue;
+    const path = join(dir, name);
+    try {
+      if (now - statSync(path).mtimeMs <= maxAgeMs) continue;
+      unlinkSync(path);
+      removed += 1;
+    } catch { /* gone already, or not ours to remove */ }
+  }
+  return removed;
 }
 
 // ---------------------------------------------------------------------------
@@ -1242,8 +1340,9 @@ export function evaluateUsageWarnings(report, store, {
           }
         }
       }
-      // Time-to-wall tiers (use hiMs = optimistic end of band still imminent)
-      if (w.eta && Number.isFinite(w.eta.loMs)) {
+      // Time-to-wall tiers (use hiMs = optimistic end of band still imminent).
+      // A band clamped to the reset says the window rolls first, not a wall.
+      if (w.eta && Number.isFinite(w.eta.loMs) && !w.eta.resetsFirst) {
         for (const mins of etaWarnMin) {
           const thr = `eta${mins}`;
           const key = warnKeysFor({
@@ -1275,10 +1374,11 @@ export function formatWarnMessage(fire, { ctxTokens = null } = {}) {
 // Accumulate samples from a watcher tick (daemon path — zero extra IO when
 // extractors run over the same appended lines).
 export function accumulateUsageSamples(store, newSamples, { now = Date.now(), keepMs = 6 * 3_600_000 } = {}) {
-  store.samples = seedUsageFromSamples(
+  // Lines of one response may arrive on different ticks: dedupe across them.
+  store.samples = dedupeSamplesById(seedUsageFromSamples(
     [...(store.samples || []), ...newSamples],
     { now, keepMs },
-  );
+  ));
   return store;
 }
 
@@ -1296,48 +1396,65 @@ export function writeStatuslineShimScript(dir = USAGE_STATUSLINE_DIR) {
 // ${SHIM_MARKER} — chain-safe Claude Code statusLine helper for unsnooze usage.
 const fs = require('fs');
 const path = require('path');
-const os = require('os');
 const { spawnSync } = require('child_process');
 
 let raw = '';
 try { raw = fs.readFileSync(0, 'utf8'); } catch { /* empty */ }
 let data = {};
 try { data = JSON.parse(raw || '{}'); } catch { /* ignore */ }
+if (!data || typeof data !== 'object') data = {};
 
-const dir = path.join(os.homedir(), '.claude', 'unsnooze');
-// 0700/0600 like the state dir: these drops carry your live rate-limit
-// numbers, and the shim is the only thing that creates them. mkdir's mode is
-// ignored for a directory that already exists, so an install that predates
-// this is repaired explicitly — the same reasoning ensureStateDir applies one
-// directory over. Skipped on Windows, where the POSIX bits are synthetic.
-try { fs.mkdirSync(dir, { recursive: true, mode: 0o700 }); } catch { /* ignore */ }
-if (process.platform !== 'win32') {
-  try { fs.chmodSync(dir, 0o700); } catch { /* not ours */ }
+// Drops go next to this script: it is installed in the Claude config dir the
+// reader (USAGE_STATUSLINE_DIR) resolves, whatever that dir is called.
+const dir = __dirname;
+// A session whose payload has no rate limits yet has nothing to record, and
+// an empty drop would shadow a valid one from another session.
+if (data.rate_limits) {
+  // 0700/0600 like the state dir: these drops carry your live rate-limit
+  // numbers, and the shim is the only thing that creates them. mkdir's mode is
+  // ignored for a directory that already exists, so an install that predates
+  // this is repaired explicitly — the same reasoning ensureStateDir applies one
+  // directory over. Skipped on Windows, where the POSIX bits are synthetic.
+  if (process.platform !== 'win32') {
+    try { fs.chmodSync(dir, 0o700); } catch { /* not ours */ }
+  }
+  // The id becomes a filename. Claude Code sends a uuid, but nothing here is
+  // in a position to trust that: a '/' or a '..' would walk the drop file out
+  // of the drop directory and overwrite any .json the user can write.
+  const rawSid = String(data.session_id || data.sessionId || 'unknown');
+  const sid = /^[A-Za-z0-9._-]{1,128}$/.test(rawSid) ? rawSid : 'unknown';
+  const drop = path.join(dir, 'usage-' + sid + '.json');
+  try {
+    fs.writeFileSync(drop, JSON.stringify({
+      rate_limits: data.rate_limits,
+      at: Date.now(),
+      sessionId: sid,
+    }), { mode: 0o600 });
+    // mode only lands when writeFileSync CREATES the file; an existing drop
+    // from before this change keeps its own until chmod'd.
+    if (process.platform !== 'win32') fs.chmodSync(drop, 0o600);
+  } catch { /* ignore */ }
 }
-// The id becomes a filename. Claude Code sends a uuid, but nothing here is
-// in a position to trust that: a '/' or a '..' would walk the drop file out
-// of ~/.claude/unsnooze and overwrite any .json the user can write.
-const rawSid = String(data.session_id || data.sessionId || 'unknown');
-const sid = /^[A-Za-z0-9._-]{1,128}$/.test(rawSid) ? rawSid : 'unknown';
-const drop = path.join(dir, 'usage-' + sid + '.json');
-try {
-  fs.writeFileSync(drop, JSON.stringify({
-    rate_limits: data.rate_limits || null,
-    at: Date.now(),
-    sessionId: sid,
-  }), { mode: 0o600 });
-  // mode only lands when writeFileSync CREATES the file; an existing drop
-  // from before this change keeps its own until chmod'd.
-  if (process.platform !== 'win32') fs.chmodSync(drop, 0o600);
-} catch { /* ignore */ }
 
-const orig = process.env.UNSNOOZE_STATUSLINE_ORIG || '';
+// The command this shim chains to is read from a file, never from the shell
+// command line: a $(...), $VAR or $1 in it would be expanded by the outer shell
+// before this script could read Claude's stdin. A readable file is
+// authoritative (even when it records no original); the env var is only the
+// fallback for an install that predates the file.
+let orig = null;
+try {
+  const meta = JSON.parse(fs.readFileSync(path.join(dir, 'statusline-original.json'), 'utf8'));
+  orig = meta && typeof meta.command === 'string' ? meta.command : '';
+} catch { /* no file */ }
+if (orig === null) orig = process.env.UNSNOOZE_STATUSLINE_ORIG || '';
 if (orig) {
   const r = spawnSync(orig, {
     input: raw, encoding: 'utf8', shell: true, env: process.env, maxBuffer: 2 * 1024 * 1024,
   });
-  process.stdout.write(r.stdout || '');
-  process.exit(r.status ?? 0);
+  if (!r.error) {
+    process.stdout.write(r.stdout || '');
+    process.exit(r.status ?? 0);
+  }
 }
 const rl = data.rate_limits || {};
 const fh = rl.five_hour || rl.fiveHour;
@@ -1348,63 +1465,117 @@ process.stdout.write('unsnooze ' + pct);
   return scriptPath;
 }
 
+// The backup keeps the source's mode (settings.json can hold tokens in `env`),
+// and an older, wider backup is tightened to it.
 function backupOnce(filePath) {
   const bak = `${filePath}.unsnooze.bak`;
-  if (existsSync(filePath) && !existsSync(bak)) {
-    try {
-      writeFileSync(bak, readFileSync(filePath));
-    } catch { /* best-effort */ }
-  }
+  try {
+    const mode = statSync(filePath).mode & 0o777;
+    if (!existsSync(bak)) copyFileSync(filePath, bak);
+    if (process.platform !== 'win32') chmodSync(bak, statSync(bak).mode & 0o777 & mode);
+  } catch { /* best-effort */ }
 }
+
+// Reads settings.json for a rewrite. Only a missing file means "start empty":
+// anything unreadable or malformed must stop the install, not be replaced.
+function readSettingsForRewrite(settingsPath) {
+  let text;
+  try {
+    text = readFileSync(settingsPath, 'utf-8');
+  } catch (err) {
+    if (err.code === 'ENOENT') return null;
+    throw err;
+  }
+  if (!text.trim()) return {};
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch (err) {
+    throw new Error(`${settingsPath} is not valid JSON (${err.message}); fix it and run this again`);
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`${settingsPath} must hold a JSON object; fix it and run this again`);
+  }
+  return parsed;
+}
+
+// Replaces settings.json atomically, keeping its mode (0600 for a new file).
+function writeSettingsFile(settingsPath, settings) {
+  let mode = 0o600;
+  try { mode = statSync(settingsPath).mode & 0o777; } catch { /* new file */ }
+  mkdirSync(dirname(settingsPath), { recursive: true });
+  const tmp = `${settingsPath}.tmp.${process.pid}`;
+  writeFileSync(tmp, JSON.stringify(settings, null, 2) + '\n', { mode });
+  // mode only lands when the tmp file is created; a leftover one keeps its own.
+  if (process.platform !== 'win32') chmodSync(tmp, mode);
+  renameSync(tmp, settingsPath);
+}
+
+function statusLineCommand(statusLine) {
+  if (typeof statusLine === 'string') return statusLine;
+  if (statusLine && typeof statusLine === 'object' && statusLine.command) {
+    return String(statusLine.command);
+  }
+  return '';
+}
+
+function isShimCommand(command) {
+  return command.includes(SHIM_MARKER) || command.includes('statusline-shim.js');
+}
+
+// Older installs chained the original through the command line:
+// UNSNOOZE_STATUSLINE_ORIG="<original>" node "<shim>".
+const ENV_PREFIXED_COMMAND = /^UNSNOOZE_STATUSLINE_ORIG=("(?:[^"\\]|\\.)*") node /;
 
 export function installStatuslineShim({
   settingsPath = join(CLAUDE_DIR, 'settings.json'),
   shimDir = USAGE_STATUSLINE_DIR,
 } = {}) {
+  const parsed = readSettingsForRewrite(settingsPath);
+  const settings = parsed ?? {};
   const scriptPath = writeStatuslineShimScript(shimDir);
-  let settings = {};
-  try {
-    settings = JSON.parse(readFileSync(settingsPath, 'utf-8'));
-  } catch {
-    settings = {};
-  }
-  if (!settings || typeof settings !== 'object') settings = {};
+  const metaPath = join(shimDir, 'statusline-original.json');
+  // Always the bare script: the original lives in statusline-original.json.
+  const command = `node ${JSON.stringify(scriptPath)}`;
 
   const existing = settings.statusLine;
-  let originalCmd = '';
-  if (existing && typeof existing === 'object' && existing.command) {
-    originalCmd = String(existing.command);
-  } else if (typeof existing === 'string') {
-    originalCmd = existing;
-  }
-  // Already our shim?
-  if (originalCmd.includes(SHIM_MARKER) || originalCmd.includes('statusline-shim.js')) {
-    return { ok: true, already: true, scriptPath };
+  const originalCmd = statusLineCommand(existing);
+  if (isShimCommand(originalCmd)) {
+    if (originalCmd === command) return { ok: true, already: true, scriptPath };
+
+    // An older shim command: keep the original it chained, replace the command.
+    const legacy = ENV_PREFIXED_COMMAND.exec(originalCmd);
+    if (legacy && !existsSync(metaPath)) {
+      try {
+        mkdirSync(shimDir, { recursive: true });
+        writeFileSync(metaPath, JSON.stringify({ command: JSON.parse(legacy[1]), at: Date.now() }, null, 2),
+          { mode: 0o600 });
+      } catch { /* the shim falls back to the env var until the next install */ }
+    }
+    settings.statusLine = {
+      ...(existing && typeof existing === 'object' ? existing : {}),
+      type: 'command',
+      command,
+    };
+    writeSettingsFile(settingsPath, settings);
+    return { ok: true, already: true, upgraded: true, scriptPath };
   }
 
   backupOnce(settingsPath);
-  // Persist original so uninstall/chain can restore
-  const metaPath = join(shimDir, 'statusline-original.json');
+  // Persist the whole original so uninstall/chain can restore it exactly
   mkdirSync(shimDir, { recursive: true });
-  writeFileSync(metaPath, JSON.stringify({ command: originalCmd || null, at: Date.now() }, null, 2));
-
-  const command = originalCmd
-    ? `UNSNOOZE_STATUSLINE_ORIG=${JSON.stringify(originalCmd)} node ${JSON.stringify(scriptPath)}`
-    : `node ${JSON.stringify(scriptPath)}`;
+  writeFileSync(metaPath, JSON.stringify({
+    command: originalCmd || null,
+    statusLine: existing ?? null,
+    at: Date.now(),
+  }, null, 2), { mode: 0o600 });
 
   settings.statusLine = {
+    ...(existing && typeof existing === 'object' ? existing : {}),
     type: 'command',
     command,
-    // padding kept if Claude supports it — harmless
-    ...(existing && typeof existing === 'object' && existing.padding != null
-      ? { padding: existing.padding }
-      : {}),
   };
-
-  mkdirSync(dirname(settingsPath), { recursive: true });
-  const tmp = `${settingsPath}.tmp.${process.pid}`;
-  writeFileSync(tmp, JSON.stringify(settings, null, 2) + '\n');
-  renameSync(tmp, settingsPath);
+  writeSettingsFile(settingsPath, settings);
   return { ok: true, already: false, scriptPath, originalCmd: originalCmd || null };
 }
 
@@ -1412,14 +1583,9 @@ export function uninstallStatuslineShim({
   settingsPath = join(CLAUDE_DIR, 'settings.json'),
   shimDir = USAGE_STATUSLINE_DIR,
 } = {}) {
-  let settings = {};
-  try {
-    settings = JSON.parse(readFileSync(settingsPath, 'utf-8'));
-  } catch {
-    return { ok: true, removed: false };
-  }
-  const cmd = settings?.statusLine?.command || settings?.statusLine || '';
-  if (typeof cmd === 'string' && !(cmd.includes(SHIM_MARKER) || cmd.includes('statusline-shim.js'))) {
+  const settings = readSettingsForRewrite(settingsPath);
+  if (settings === null) return { ok: true, removed: false };
+  if (!isShimCommand(statusLineCommand(settings.statusLine))) {
     return { ok: true, removed: false };
   }
   let original = null;
@@ -1427,14 +1593,16 @@ export function uninstallStatuslineShim({
     original = JSON.parse(readFileSync(join(shimDir, 'statusline-original.json'), 'utf-8'));
   } catch { /* none */ }
 
-  if (original?.command) {
+  if (original?.statusLine != null) {
+    // The whole original value, padding and any unknown fields included.
+    settings.statusLine = original.statusLine;
+  } else if (original?.command) {
+    // Metadata from an older install saved only the command.
     settings.statusLine = { type: 'command', command: original.command };
   } else {
     delete settings.statusLine;
   }
-  const tmp = `${settingsPath}.tmp.${process.pid}`;
-  writeFileSync(tmp, JSON.stringify(settings, null, 2) + '\n');
-  renameSync(tmp, settingsPath);
+  writeSettingsFile(settingsPath, settings);
   return { ok: true, removed: true };
 }
 
@@ -1451,7 +1619,9 @@ export async function cmdUsage(args = []) {
   if (args.includes('--install-statusline')) {
     try {
       const r = installStatuslineShim();
-      if (r.already) {
+      if (r.upgraded) {
+        console.log('unsnooze: statusline shim updated to the current form.');
+      } else if (r.already) {
         console.log('unsnooze: statusline shim already installed.');
       } else {
         console.log(`unsnooze: statusline shim installed → ${r.scriptPath}`);
@@ -1564,6 +1734,22 @@ export function usageExitCode(report) {
   return over ? 2 : 0;
 }
 
+// Samples sharing a message id are one response written as several transcript
+// lines: keep the latest of each (ties go to the later one). Samples without an
+// id are untouched. Linear, and returns the input itself when nothing has an id.
+export function dedupeSamplesById(samples) {
+  const chosen = new Map();
+  for (let i = 0; i < samples.length; i++) {
+    const s = samples[i];
+    if (!s.id) continue;
+    const key = `${s.agent}:${s.id}`;
+    const previous = chosen.get(key);
+    if (previous === undefined || !(s.at < samples[previous].at)) chosen.set(key, i);
+  }
+  if (chosen.size === 0) return samples;
+  return samples.filter((s, i) => !s.id || chosen.get(`${s.agent}:${s.id}`) === i);
+}
+
 function mergeSamples(...lists) {
   const map = new Map();
   for (const list of lists) {
@@ -1573,7 +1759,8 @@ function mergeSamples(...lists) {
       if (!map.has(key)) map.set(key, s);
     }
   }
-  return [...map.values()].sort((a, b) => a.at - b.at);
+  const merged = [...map.values()].sort((a, b) => a.at - b.at);
+  return dedupeSamplesById(merged);
 }
 
 // ---------------------------------------------------------------------------
@@ -1586,6 +1773,12 @@ export async function tickUsageWarnings({
 } = {}) {
   if (getConfig('usageWarn') === 'off') return 0;
   if (!getConfig('notifications')) return 0;
+
+  // At most hourly: the directory only grows by one file per Claude session.
+  if (now - lastDropPruneAt >= DROP_PRUNE_INTERVAL_MS) {
+    lastDropPruneAt = now;
+    pruneStatuslineDrops({ now });
+  }
 
   const state = readState();
   const store = readUsageStore();

@@ -5,10 +5,10 @@
 
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 
 const DIR = mkdtempSync(join(tmpdir(), 'unsnooze-lock-backoff-'));
 process.env.UNSNOOZE_STATE_DIR = DIR;
@@ -104,6 +104,46 @@ test('acquireSingleton replaces a dead-pid or garbage lock', () => {
   writeFileSync(RESUMER_LOCK, 'not-a-pid');
   assert.equal(acquireSingleton(), true);
   releaseSingleton();
+});
+
+test('acquireSingleton leaves a fresh empty lock alone: its creator may be mid-write', () => {
+  writeFileSync(RESUMER_LOCK, '');
+  assert.equal(acquireSingleton({ isResumer: () => false }), false);
+  assert.ok(existsSync(RESUMER_LOCK), 'the lock is not unlinked');
+  assert.equal(readFileSync(RESUMER_LOCK, 'utf-8'), '');
+  rmSync(RESUMER_LOCK, { force: true });
+});
+
+test('acquireSingleton replaces an empty lock once it is old enough to be debris', () => {
+  writeFileSync(RESUMER_LOCK, '');
+  const old = new Date(Date.now() - 60_000);
+  utimesSync(RESUMER_LOCK, old, old);
+  assert.equal(acquireSingleton({ isResumer: () => false }), true);
+  assert.equal(readFileSync(RESUMER_LOCK, 'utf-8'), String(process.pid));
+  releaseSingleton();
+});
+
+test('a lock taken by someone else between the stale verdict and the takeover is not stolen', () => {
+  const rival = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  try {
+    writeFileSync(RESUMER_LOCK, String(process.ppid));
+    let calls = 0;
+    // The first judgment calls the holder stale; before the takeover judges again,
+    // the rival replaces the lock with its own. The second judgment must honor it.
+    const isResumer = () => {
+      calls += 1;
+      if (calls > 1) return true;
+      writeFileSync(RESUMER_LOCK, String(rival.pid));
+      return false;
+    };
+
+    assert.equal(acquireSingleton({ isResumer }), false);
+    assert.equal(calls, 2, 'the takeover judged the lock again');
+    assert.equal(readFileSync(RESUMER_LOCK, 'utf-8'), String(rival.pid), 'the rival keeps the lock');
+  } finally {
+    rival.kill('SIGKILL');
+    rmSync(RESUMER_LOCK, { force: true });
+  }
 });
 
 test('manual resume-now records are exempt from retry backoff', () => {

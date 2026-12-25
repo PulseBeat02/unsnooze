@@ -32,7 +32,7 @@ import { getConfig } from './settings.js';
 import { notify } from './notify.js';
 import { makeLogger } from './logger.js';
 import {
-  extractClaudeUsage, extractCodexUsage,
+  extractClaudeUsage, extractCodexUsage, isSubagentTranscript,
   readUsageStore, writeUsageStore, accumulateUsageSamples,
   prepareCalibrationSample, applyCalibrationToState,
   collectClaudeSamples, collectCodexSamples,
@@ -75,8 +75,11 @@ export function claudeSource({ roots }) {
           timestampMs: rec.timestampMs,
         }));
     },
-    usage(lines) {
-      return lines.map(extractClaudeUsage).filter(Boolean);
+    usage(lines, path) {
+      // subagents/agent-*.jsonl flags every line isSidechain; it is the only
+      // copy of those turns, so they count there and not in a parent transcript.
+      const allowSidechain = isSubagentTranscript(path);
+      return lines.map(line => extractClaudeUsage(line, { allowSidechain })).filter(Boolean);
     },
   };
 }

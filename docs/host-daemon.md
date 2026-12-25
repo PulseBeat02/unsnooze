@@ -87,7 +87,8 @@ monitor / mux / resumer / reconcile stay here          listener "host" 127.0.0.1
 - `selectRoutingAccount` and `fetchUsageSnapshot` ask the host for remote providers; an unreachable host
   reads as `network_error`, which holds sessions and never wakes one. The worker refreshes the mirror
   before each 30 s reconciliation.
-- Removing `accounts-remote.json` switches back to local routing on the next request, no restart.
+- Removing `accounts-remote.json` switches routing to local on the next request, no restart, but it leaves the
+  `remote` references in `accounts.json`. Go back with `unsnooze accounts remote disable`, which restores both.
 - Local account commands refuse to change a remote provider.
 
 ### Claude, Codex and agy credential files in the devbox
@@ -129,7 +130,19 @@ Claude Docs, usage display) need the claude.ai login and may not work on a route
 2. **Install on the host** (anytime): `deploy/host/install.sh`. Nothing enabled.
 3. **Import the logins** (anytime, devbox untouched): `deploy/host/import-from-devbox.sh`. It refuses if the
    Codex access token has < 24 h left, so neither side refreshes during the switch.
-4. **Start the host** (no effect on the devbox yet):
+   Steps 4 and 5 must both finish inside the validity window step 3 checked (24 h by default): after that
+   the Codex access token nears expiry and the devbox would refresh it while the host holds a copy. Run
+   `date` and note when step 3 ran.
+4. **Start the host** (no effect on the devbox yet). First check the time left: `date` against the step 3 time,
+   and the access token's remaining validity in the devbox's `credentials/codex-*.json` (`expiresAt`, in ms).
+   If less than a few hours remain, repeat step 3 instead of continuing.
+   Also check that the devbox did not refresh the login since the import: the import script appends one line
+   per file to `/var/lib/unsnooze-vault/import-stamps`, so take the newest line for each file and compare it
+   with the devbox file, for example
+   `stat -c '%n %Y %s' /srv/data/apps/devbox/home/.unsnooze/credentials/codex-*.json` against
+   `grep codex- /var/lib/unsnooze-vault/import-stamps | tail -n 1`. A refreshed login shows a different
+   modification time or size, and then the host's vault copy holds a rotated, spent refresh token even though
+   `expiresAt` looks fresh. If they differ, repeat step 3 instead of continuing.
    `systemctl enable --now unsnooze-host-devbox.socket unsnooze-host-local.socket unsnooze-host-vault-save.path unsnooze-host-vault-save.timer`
    then check: `curl -s --unix-socket /srv/data/apps/devbox/home/.unsnooze-host/router.sock http://x/health`,
    `.../accounts/v1/usage?refresh=1` (both accounts `ok`), and one real request with the host token:
@@ -149,17 +162,30 @@ Claude Docs, usage display) need the claude.ai login and may not work on a route
 
 ## Rollback
 
-- Before step 7: `unsnooze accounts remote disable` in the devbox restores the local references; routing is
-  local on the next request. Stop the host service afterwards so only one side holds the Codex login.
-- After step 7: first `systemctl stop unsnooze-host.service` (stops host refreshes), then
-  `unsnooze-host-vault export <name> /srv/data/apps/devbox/home/.unsnooze/credentials/<name>` and
-  `chown 2000:2000` for the Claude and Codex files, then `unsnooze accounts remote disable`.
-- Copy `/var/lib/unsnooze/affinity/*.json` back to the devbox if chained Codex sessions must keep their account.
+One order, at any point after step 5 (before or after step 7). The host may have refreshed the Codex login
+since the import, and refresh tokens rotate, so the host stops first and the devbox gets the newest copy
+before it routes locally again:
+
+1. Stop the host, so nothing refreshes any more:
+   `systemctl disable --now unsnooze-host-devbox.socket unsnooze-host-local.socket` and
+   `systemctl stop unsnooze-host.service`. Confirm that all three are down:
+   `systemctl is-active unsnooze-host-devbox.socket unsnooze-host-local.socket unsnooze-host.service`
+   must print `inactive` three times.
+2. Export the logins over the devbox files: `unsnooze-host-vault export <name> /srv/data/apps/devbox/home/.unsnooze/credentials/<name>`
+   for the Codex file (and for the Claude token if step 7 removed it), then `chown 2000:2000` and `chmod 600` on
+   each. Skip the Codex export only if you have confirmed that the host's copy is unchanged since the import:
+   export it to a scratch file and `cmp` it with the devbox file.
+3. `unsnooze accounts remote disable` in the devbox. It restores the local references from
+   `accounts.pre-remote.json` and removes `accounts-remote.json`; routing is local on the next request.
+   Do not delete `accounts-remote.json` by hand: that switches routing back but leaves the `remote` references
+   in `accounts.json`, which no local code can read a login from.
+
+Copy `/var/lib/unsnooze/affinity/*.json` back to the devbox if chained Codex sessions must keep their account.
 
 ## Risks
 
-- **Two Codex refreshers** = a revoked login. Avoided by the 24 h check in step 3, the switch in step 5 and
-  stopping the host before any rollback. Never run the host and a local-mode devbox on the same Codex login.
+- **Two Codex refreshers** = a revoked login. Avoided by the 24 h check in step 3, the switch in step 5 (both
+  inside that 24 h window) and stopping the host before any rollback. Never run the host and a local-mode devbox on the same Codex login.
 - Host down = every devbox agent gets 502 / sessions are held (systemd `Restart=always`; the socket stays
   bound while the service restarts, so requests queue instead of failing).
 - Step 1 restarts the devbox router once (about a second); a streaming request at that moment fails and is
@@ -173,6 +199,7 @@ Claude Docs, usage display) need the claude.ai login and may not work on a route
 
 `test/account-remote.test.js`: trusted socket vs token listener, API without credentials, input validation,
 forwarding (local token checked and dropped, provider token only on the host, launch header not sent
-upstream), hot switch back by deleting the file, 409 -> local resume request, host outage (502, held
+upstream), forwarding stops when `accounts-remote.json` is removed (the supported way back is
+`accounts remote disable`, which the enable/disable round trip covers), 409 -> local resume request, host outage (502, held
 selection, `network_error` usage), enable/disable round trip with agy kept local, CLI guards, systemd fd
 parsing, and the real `_host-router` lifecycle.

@@ -54,6 +54,18 @@ test('due session with a live owned claude pane → plan: inject, with the exact
   assert.match(plan.message, /Continue where you left off/, 'default resume message resolved');
 });
 
+test('a managed-account record says the live account check was not evaluated', async () => {
+  const rec = seed({});
+  const plan = await planFor(rec, {
+    mux: liveClaudePane(), matchesLease: async () => true, accountManaged: () => true,
+  });
+  assert.ok(plan.gates.some(g => /managed account/.test(g) && /not evaluated/.test(g)),
+    `the dry run must not imply the account gate passed: ${plan.gates}`);
+
+  const unmanaged = await planFor(rec, { mux: liveClaudePane(), matchesLease: async () => true });
+  assert.ok(!unmanaged.gates.some(g => /managed account/.test(g)), 'no note without managed accounts');
+});
+
 test('not-due session → waiting, with the gate explained; nothing actionable', async () => {
   const rec = seed({ resetAt: Date.now() + 3_600_000 });
   const plan = await planFor(rec, { mux: liveClaudePane(), matchesLease: async () => true });

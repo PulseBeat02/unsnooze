@@ -139,13 +139,16 @@ export function queueList() {
     .map(e => ({ ...e }));
 }
 
+// The statuses queueRemove can still cancel: an entry that is waiting.
+export const REMOVABLE_STATUSES = ['pending', 'launching'];
+
 // pending/launching → cancelled (terminal, later pruned). Already-terminal or
 // unknown ids are a no-op — the caller should treat `false` as "nothing to do".
 export function queueRemove(id) {
   let removed = false;
   updateState(state => {
     const entry = state.promptQueue.find(e => e.id === id);
-    if (entry && ['pending', 'launching'].includes(entry.status)) {
+    if (entry && REMOVABLE_STATUSES.includes(entry.status)) {
       entry.status = 'cancelled';
       removed = true;
     }
@@ -171,18 +174,23 @@ export function queueClear() {
 // Min future resetAt among an agent's stopped/resuming session records, with
 // the same 60s margin peel resolveClaudeResetAnchor uses (usage.js:649) —
 // `resetAt` in the ledger already includes RESET_MARGIN_MS.
-function bestRecordAnchor(agentId, sessions, now) {
+function bestRecordAnchor(agentId, sessions, now, accept = null) {
   const list = sessions ? Object.values(sessions) : Object.values(readState().sessions || {});
   let best = null;
   for (const s of list) {
     if (s.agent !== agentId) continue;
     if (!['stopped', 'resuming'].includes(s.status)) continue;
     if (!Number.isFinite(s.resetAt)) continue;
+    if (accept && !accept(s)) continue;
     const raw = s.resetAt - 60_000;
     if (raw <= now - 60_000) continue;
     if (best == null || raw < best) best = raw;
   }
   return best;
+}
+
+function isFiveHourFallbackRecord(s) {
+  return (!s.resetSource || s.resetSource === 'fallback') && (!s.limitType || s.limitType === '5h' || s.limitType === 'unknown');
 }
 
 // Best-known reset-window anchor for an agent. Never fabricates a time: no
@@ -191,7 +199,12 @@ export function resolveAgentResetAnchor(agentId, { sessions = null, now = Date.n
   if (agentId === 'claude') {
     const exactClaude = readExactClaudeFromStatusline({ now });
     const { resetAtMs, source } = resolveClaudeResetAnchor({ exactClaude, sessions, now });
-    return { resetAtMs, source };
+    if (resetAtMs != null) return { resetAtMs, source };
+    // The usage anchor ignores a stopped session whose resetAt is only a probe
+    // time. Null reads as "due now", which would type into a limited agent, so
+    // keep waiting for that probe.
+    const probeAt = bestRecordAnchor('claude', sessions, now, isFiveHourFallbackRecord);
+    return probeAt == null ? { resetAtMs: null, source: null } : { resetAtMs: probeAt, source: 'fallback' };
   }
   if (agentId === 'codex') {
     const samples = (readUsageStore().samples || [])

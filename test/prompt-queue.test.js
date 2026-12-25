@@ -415,6 +415,26 @@ test('resolveAgentResetAnchor: claude prefers a fresh statusline exact reset ove
   assert.equal(anchor.resetAtMs, statuslineResetAtMs);
 });
 
+test('resolveAgentResetAnchor: claude keeps waiting for a fallback probe time, which is not a window reset', () => {
+  resetState();
+  rmSync(STATUSLINE_DIR, { recursive: true, force: true });
+  const now = Date.now();
+  const probeAt = now + 20 * 60_000;
+  const sessions = {
+    f: {
+      key: 'f', agent: 'claude', status: 'stopped', limitType: '5h', pane: '%1', mux: 'tmux',
+      detectedAt: now, resetAt: probeAt, resetSource: 'fallback',
+    },
+  };
+  const anchor = resolveAgentResetAnchor('claude', { sessions, now });
+  assert.equal(anchor.source, 'fallback');
+  assert.equal(anchor.resetAtMs, probeAt - 60_000);
+
+  updateState(s => { s.sessions.f = sessions.f; return s; });
+  queueAdd({ cwd: '/tmp/proj', agent: 'claude', prompt: 'held behind a probe', spawn: false });
+  assert.deepEqual(duePromptEntries(now).map(e => e.id), [], 'a queued prompt is not typed into a limited agent');
+});
+
 test('resolveAgentResetAnchor: unknown agent with no records returns null anchor', () => {
   resetState();
   const anchor = resolveAgentResetAnchor('some-unregistered-agent', { sessions: {}, now: Date.now() });

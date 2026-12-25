@@ -97,6 +97,23 @@ test('at the ceiling, a headless Codex workspace wall is held with the Codex rem
   assert.doesNotMatch(saved.lastError, /\/model/, 'not the Claude slash command');
 });
 
+test('at the ceiling, a stale snapshot neither fails the record nor notifies', async () => {
+  const old = Date.now() - (FALLBACK_RESET_MS + RESET_MARGIN_MS + 60_000);
+  const rec = seedModelStop({ detectedAt: old, probeCount: 5 });
+  updateState(state => {
+    state.sessions[rec.key].bannerAt = Date.now();   // a newer stop episode landed mid-probe
+    return state;
+  });
+
+  const result = await dispatchOne(rec, {
+    resolveMux: () => limitedPane([]),
+    mux: limitedPane([]),
+  });
+
+  assert.equal(result, 'stale', 'the "needs you" hold is skipped for a stop that is gone');
+  assert.equal(readState().sessions[rec.key].status, 'stopped', 'the newer stop is untouched');
+});
+
 test('the Codex adapter names a remedy for a workspace wall that is not Claude\'s', async () => {
   const { modelRemedy } = await import('../src/patterns.js');
   const { getAgent } = await import('../src/agents/index.js');

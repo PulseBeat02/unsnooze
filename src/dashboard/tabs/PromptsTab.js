@@ -1,7 +1,7 @@
 // Prompts tab: list + manage the one-shot prompt queue (src/prompt-queue.js)
 // straight from the dashboard. Writes go through the same locked
 // updateState() the daemon uses — safe to call next to it.
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Box, Text, useInput } from 'ink';
 import { homedir } from 'node:os';
 import { existsSync, statSync } from 'node:fs';
@@ -9,7 +9,7 @@ import { isAbsolute } from 'node:path';
 import { theme } from '../theme.js';
 import { fmtCountdown } from '../data.js';
 import { TextInput } from '../components/TextInput.js';
-import { queueAdd, queueRemove } from '../../prompt-queue.js';
+import { queueAdd, queueRemove, REMOVABLE_STATUSES } from '../../prompt-queue.js';
 import { listAgents } from '../../agents/index.js';
 import { getConfig } from '../../settings.js';
 import { readHosts, remoteQueueAdd } from '../../fleet.js';
@@ -57,6 +57,7 @@ export function initFormState({ path = '', agents = ['claude'], hosts = [] } = {
   return {
     step: 'path',
     path, pathError: null,
+    localPath: null,                                 // the validated local dir, kept while a remote path is entered
     forHost: null,                                   // set once a remote host is chosen
     agents, agentIndex: Math.max(0, agents.indexOf('claude')),
     whenIndex: 0,
@@ -64,6 +65,7 @@ export function initFormState({ path = '', agents = ['claude'], hosts = [] } = {
     hosts, hostIndex: 0,                              // 0 = local
     prompt: '',
     submitError: null,
+    submitting: false,                                // a remote add is in flight
   };
 }
 
@@ -76,7 +78,11 @@ function clampIndex(i, len) {
 // form" (only true step 1, with no host re-entry in progress).
 function back(state) {
   switch (state.step) {
-    case 'path': return state.forHost ? { ...state, step: 'host', forHost: null } : null;
+    case 'path':
+      // Leaving the remote path: the local directory is the path again.
+      return state.forHost
+        ? { ...state, step: 'host', forHost: null, path: state.localPath ?? state.path, pathError: null }
+        : null;
     case 'agent': return { ...state, step: 'path' };
     case 'when': return { ...state, step: 'agent' };
     case 'at': return { ...state, step: 'when' };
@@ -99,7 +105,9 @@ export function formReduce(state, event) {
       if (!event.ok) return { ...state, pathError: event.error };
       // Coming back from a host pick: the re-entered path goes straight to
       // the prompt step — agent/when/host were already chosen this round.
-      return { ...state, path: event.value, pathError: null, step: state.forHost ? 'prompt' : 'agent' };
+      if (state.forHost) return { ...state, path: event.value, pathError: null, step: 'prompt' };
+      // A newly validated local path supersedes any one kept for a host pick.
+      return { ...state, path: event.value, localPath: null, pathError: null, step: 'agent' };
     case 'AGENT_SELECT':
       return { ...state, agentIndex: clampIndex(event.index, state.agents.length) };
     case 'AGENT_CONFIRM':
@@ -121,14 +129,25 @@ export function formReduce(state, event) {
     case 'HOST_SELECT':
       return { ...state, hostIndex: clampIndex(event.index, state.hosts.length + 1) };
     case 'HOST_CONFIRM':
-      if (state.hostIndex === 0) return { ...state, forHost: null, step: 'prompt' };
-      // Remote path differs from local — clear the prefill and re-collect it.
-      return { ...state, forHost: state.hosts[state.hostIndex - 1], path: '', pathError: null, step: 'path' };
+      // Local: the path is the validated local directory again, never a remote one.
+      if (state.hostIndex === 0) {
+        return { ...state, forHost: null, path: state.localPath ?? state.path, pathError: null, step: 'prompt' };
+      }
+      // Remote path differs from local — clear the prefill and re-collect it,
+      // keeping the local directory for a later switch back to "local".
+      return {
+        ...state, forHost: state.hosts[state.hostIndex - 1], localPath: state.localPath ?? state.path,
+        path: '', pathError: null, step: 'path',
+      };
     case 'PROMPT_CHANGE':
+      if (state.submitting) return state;
       return { ...state, prompt: event.value, submitError: null };
+    case 'SUBMIT_START':
+      return { ...state, submitting: true, submitError: null };
     case 'SUBMIT_ERROR':
-      return { ...state, submitError: event.error };
+      return { ...state, submitting: false, submitError: event.error };
     case 'BACK':
+      if (state.submitting) return state; // the ssh round trip is still running
       return back(state);
     default:
       return state;
@@ -260,7 +279,8 @@ function PromptStep({ state, dispatch, onSubmitFinal }) {
       }),
     ),
     state.submitError ? h(Text, { color: theme.crit }, state.submitError) : null,
-    h(Text, { color: theme.muted, dimColor: true }, 'enter to queue · esc back'),
+    h(Text, { color: theme.muted, dimColor: true },
+      state.submitting ? `queueing on ${state.forHost}…` : 'enter to queue · esc back'),
   );
 }
 
@@ -277,7 +297,10 @@ const STEP_COMPONENTS = { agent: AgentStep, when: WhenStep, at: AtStep, host: Ho
 export function submitFinal(state, value, {
   setForm, dispatch, onRefresh, onStatus,
   queueAddFn = queueAdd, remoteQueueAddFn = remoteQueueAdd, readHostsFn = readHosts,
+  submittingRef = { current: false }, // shared across calls: ignores enter while an ssh add is in flight
+  isFormOpen = () => true,            // false once the form was closed or unmounted
 } = {}) {
+  if (submittingRef.current) return;
   const agent = state.agents[state.agentIndex];
   const mode = WHEN_OPTIONS[state.whenIndex];
   const atMs = mode === 'at' ? state.atMs : null;
@@ -286,18 +309,42 @@ export function submitFinal(state, value, {
     const hostName = state.forHost;
     const cwd = state.path;
     const entry = readHostsFn()[hostName];
-    setForm(null); // fire-and-forget — the ssh round trip reports back later
-    remoteQueueAddFn(hostName, { cwd, agent, prompt: value, mode, atMs }, { entryOrDest: entry })
+    // The form stays open (typed prompt intact) until the ssh round trip says
+    // whether the add worked; a failure must not cost the user their text.
+    submittingRef.current = true;
+    dispatch({ type: 'SUBMIT_START' });
+    const fail = (reason) => {
+      submittingRef.current = false;
+      const message = `queue add on ${hostName} failed — ${reason}`;
+      dispatch({ type: 'SUBMIT_ERROR', error: message });
+      // Nobody is looking at the form any more: say it where the user can still see it.
+      if (!isFormOpen()) onStatus?.(`prompts: ${message}`);
+    };
+    let pending;
+    try {
+      pending = Promise.resolve(remoteQueueAddFn(hostName, { cwd, agent, prompt: value, mode, atMs }, { entryOrDest: entry }));
+    } catch (e) {
+      pending = Promise.reject(e);
+    }
+    pending
       .then((res) => {
-        onStatus?.(res.ok
-          ? `prompts: queued ${res.id || ''} for ${agent} on ${hostName}:${shortenCwd(cwd)}`
-          : `prompts: queue add on ${hostName} failed — ${res.error || 'unknown error'}`);
+        if (!res.ok) { fail(res.error || 'unknown error'); return; }
+        submittingRef.current = false;
+        setForm(null);
+        onStatus?.(`prompts: queued ${res.id || ''} for ${agent} on ${hostName}:${shortenCwd(cwd)}`);
       })
-      .catch((e) => onStatus?.(`prompts: queue add on ${hostName} failed — ${e.message}`));
+      .catch((e) => fail(e.message));
     return;
   }
 
-  const result = queueAddFn({ cwd: state.path, agent, prompt: value, mode, atMs });
+  let result;
+  try {
+    result = queueAddFn({ cwd: state.path, agent, prompt: value, mode, atMs });
+  } catch (e) {
+    // updateState throws on a state-lock timeout or an unwritable state dir.
+    dispatch({ type: 'SUBMIT_ERROR', error: `could not queue the prompt — ${e.message}` });
+    return;
+  }
   if (!result.ok) {
     dispatch({
       type: 'SUBMIT_ERROR',
@@ -315,11 +362,26 @@ export function submitFinal(state, value, {
 // Same idea for the list view's y/n remove confirmation — pulled out so the
 // queueRemove call and its onRefresh wiring have a seam a test can drive
 // with a stub, without going through useInput's raw keypress handling.
-export function removeEntry(id, { setConfirmId, onRefresh, queueRemoveFn = queueRemove } = {}) {
-  const removed = queueRemoveFn(id);
+export function removeEntry(id, { setConfirmId, onRefresh, onStatus, queueRemoveFn = queueRemove } = {}) {
+  let removed = false;
+  try {
+    removed = queueRemoveFn(id);
+  } catch (e) {
+    // updateState throws on a state-lock timeout or an unwritable state dir.
+    setConfirmId(null);
+    onStatus?.(`prompts: could not remove ${id} — ${e.message}`);
+    return false;
+  }
   setConfirmId(null);
   onRefresh?.();
+  if (!removed) onStatus?.(`prompts: ${id} is no longer waiting, nothing to remove`);
   return removed;
+}
+
+// Only a waiting entry can be cancelled; delivered/failed/cancelled rows stay
+// in the list until they are pruned.
+export function isRemovable(entry) {
+  return REMOVABLE_STATUSES.includes(entry?.status);
 }
 
 // -- tab -------------------------------------------------------------------
@@ -348,13 +410,21 @@ export function PromptsTab({
   useEffect(() => { onFormOpenChange?.(form != null || confirmId != null); }, [form, confirmId]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => () => onFormOpenChange?.(false), []); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // Read by an ssh add that settles later: has the form been closed or unmounted meanwhile?
+  const formRef = useRef(form);
+  formRef.current = form;
+  useEffect(() => () => { formRef.current = null; }, []);
+  const submittingRef = useRef(false);
+
   const dispatch = (event) => setForm(prev => (prev == null ? prev : formReduce(prev, event)));
 
-  const onSubmitFinal = (value) => submitFinal(form, value, { setForm, dispatch, onRefresh, onStatus });
+  const onSubmitFinal = (value) => submitFinal(form, value, {
+    setForm, dispatch, onRefresh, onStatus, submittingRef, isFormOpen: () => formRef.current != null,
+  });
 
   useInput((input, key) => {
     if (confirmId) {
-      if (input === 'y') { removeEntry(confirmId, { setConfirmId, onRefresh }); return; }
+      if (input === 'y') { removeEntry(confirmId, { setConfirmId, onRefresh, onStatus }); return; }
       if (input === 'n' || key.escape) { setConfirmId(null); }
       return; // swallow everything else while a remove is pending confirmation
     }
@@ -368,7 +438,12 @@ export function PromptsTab({
     }
     if ((input === 'd' || input === 'x') && entries.length) {
       const entry = entries[Math.min(selected, entries.length - 1)];
-      if (entry) setConfirmId(entry.id);
+      if (!entry) return;
+      if (!isRemovable(entry)) {
+        onStatus?.(`prompts: ${entry.id} is already ${entry.status}, nothing to remove`);
+        return;
+      }
+      setConfirmId(entry.id);
     }
   }, { isActive: form == null });
 
@@ -386,7 +461,7 @@ export function PromptsTab({
   }
 
   return h(Box, { flexDirection: 'column' },
-    h(Text, { color: theme.muted }, `${entries.length} queued prompt(s)`),
+    h(Text, { color: theme.muted }, `${entries.filter(isRemovable).length} queued prompt(s)`),
     h(Text, null, ' '),
     entries.length === 0
       ? h(Text, { color: theme.muted, dimColor: true }, 'no queued prompts — press a to add')

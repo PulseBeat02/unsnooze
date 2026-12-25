@@ -58,10 +58,10 @@ the *same* session by typing a message (or reopening it via the agent's own
 - **Type only your configured message** (`resumeMessage`, with per-agent and
   per-session overrides). Preview exactly what would be typed, without sending
   anything: `unsnooze preview`. *(src/settings.js, src/resumer.js `planFor`)*
-- **Make at most two kinds of network request, both opt-controlled:** a version
-  check `GET https://registry.npmjs.org/unsnooze/latest` (no identifying data, 3s
-  timeout, fails closed; disable with `updateCheck=false` /
-  `UNSNOOZE_UPDATE_CHECK=0`), and — **only if you configure a topic** — ntfy push
+- **Make at most two kinds of network request, both opt-in:** a version
+  check `GET https://registry.npmjs.org/unsnooze/latest` (off by default; enable
+  with `updateCheck=on` / `UNSNOOZE_UPDATE_CHECK=1`; no identifying data, 3s
+  timeout, fails closed), and — **only if you configure a topic** — ntfy push
   notifications to the server you choose (`ntfyServer`/`ntfyTopic`; off by
   default; `ntfyPrivacy=terse` keeps directory paths out of the payload).
   *(src/update-check.js, src/notify-ntfy.js)*

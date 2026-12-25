@@ -53,6 +53,10 @@ const {
   pctSpaceEta,
   usageExitCode,
   collectClaudeSamples,
+  accumulateUsageSamples,
+  readExactClaudeFromStatusline,
+  pruneStatuslineDrops,
+  resolveClaudeResetAnchor,
 } = await import('../src/usage.js');
 
 const { readState, updateState } = await import('../src/state.js');
@@ -606,7 +610,8 @@ test('statusline shim chains and is removable without clobbering unknown setting
   const after = JSON.parse(readFileSync(settingsPath, 'utf-8'));
   assert.equal(after.other, true);
   assert.match(after.statusLine.command, /statusline-shim\.js/);
-  assert.match(after.statusLine.command, /UNSNOOZE_STATUSLINE_ORIG/);
+  // The original is chained from statusline-original.json, never via the command line
+  assert.doesNotMatch(after.statusLine.command, /UNSNOOZE_STATUSLINE_ORIG|echo hello/);
 
   const r2 = installStatuslineShim({ settingsPath, shimDir });
   assert.equal(r2.already, true);
@@ -816,7 +821,7 @@ test('collectClaudeSamples includes subagents/agent-*.jsonl in the burn sum', ()
   mkdirSync(sess, { recursive: true });
   const subPath = join(sess, 'agent-abc123.jsonl');
   writeFileSync(subPath, JSON.stringify({
-    type: 'assistant', timestamp: new Date().toISOString(),
+    type: 'assistant', timestamp: new Date().toISOString(), isSidechain: true,
     message: { model: 'claude-sonnet-4', usage: { input_tokens: 500, output_tokens: 100 } },
   }) + '\n');
 
@@ -944,4 +949,262 @@ test('cmdUsage --json e2e: exit 0, stable JSON, no state mutation', () => {
   assert.equal(readFileSync(statePath, 'utf-8'), before);
   assert.ok(!existsSync(join(stateDir, 'usage.json')));
   rmSync(home, { recursive: true, force: true });
+});
+
+// --- review fixes: sample counting ---
+
+const assistantLine = (timestamp, extra = {}, message = {}) => JSON.stringify({
+  type: 'assistant',
+  timestamp: new Date(timestamp).toISOString(),
+  ...extra,
+  message: {
+    model: 'claude-sonnet-4',
+    usage: { input_tokens: 100, output_tokens: 50 },
+    ...message,
+  },
+});
+
+test('extractClaudeUsage: a sidechain line counts only when the caller allows it, and carries the message id', () => {
+  const line = assistantLine(Date.now(), { isSidechain: true }, { id: 'msg_1' });
+  assert.equal(extractClaudeUsage(line), null);
+  assert.equal(extractClaudeUsage(line, { allowSidechain: false }), null);
+  const sample = extractClaudeUsage(line, { allowSidechain: true });
+  assert.equal(sample.weighted, 150);
+  assert.equal(sample.id, 'msg_1');
+  assert.equal(extractClaudeUsage(assistantLine(Date.now())).id, null);
+});
+
+test('collectClaudeSamples: sidechain lines count in subagents files and not in a parent transcript', () => {
+  const root = join(DIR, 'projects-sidechain');
+  const proj = join(root, 'proj');
+  const sub = join(proj, '44444444-4444-4444-4444-444444444444', 'subagents');
+  mkdirSync(sub, { recursive: true });
+  const now = Date.now();
+  writeFileSync(join(proj, '44444444-4444-4444-4444-444444444444.jsonl'),
+    assistantLine(now - 60_000, { isSidechain: true }) + '\n');
+  writeFileSync(join(sub, 'agent-x.jsonl'), assistantLine(now - 30_000, { isSidechain: true }) + '\n');
+
+  const samples = collectClaudeSamples({ roots: [root], now, lookbackMs: 3_600_000 });
+  assert.equal(samples.length, 1);
+  assert.equal(samples[0].at, new Date(now - 30_000).getTime());
+});
+
+test('collectClaudeSamples: several transcript lines of one message count once', () => {
+  const root = join(DIR, 'projects-dupes');
+  const proj = join(root, 'proj');
+  mkdirSync(proj, { recursive: true });
+  const now = Date.now();
+  writeFileSync(join(proj, '55555555-5555-5555-5555-555555555555.jsonl'), [
+    assistantLine(now - 3000, {}, { id: 'msg_a' }),
+    assistantLine(now - 2000, {}, { id: 'msg_a' }),
+    assistantLine(now - 1000, {}, { id: 'msg_a' }),
+    assistantLine(now - 500, {}, { id: 'msg_b' }),
+    assistantLine(now - 400),
+  ].join('\n') + '\n');
+
+  const samples = collectClaudeSamples({ roots: [root], now, lookbackMs: 3_600_000 });
+  assert.equal(samples.length, 3, 'msg_a once, msg_b once, the id-less line as it was');
+  assert.equal(samples.filter(s => s.id === 'msg_a').length, 1);
+  assert.equal(samples.find(s => s.id === 'msg_a').at, new Date(now - 1000).getTime(), 'the latest line is kept');
+});
+
+test('accumulateUsageSamples: lines of one message split over two ticks count once', () => {
+  const now = Date.now();
+  const first = { agent: 'claude', at: now - 2000, weighted: 150, id: 'msg_t' };
+  const second = { agent: 'claude', at: now - 1000, weighted: 150, id: 'msg_t' };
+  const anonymous = { agent: 'claude', at: now - 1000, weighted: 150, id: null };
+  const store = { samples: [] };
+  accumulateUsageSamples(store, [first, anonymous], { now });
+  accumulateUsageSamples(store, [second], { now });
+  assert.equal(store.samples.length, 2);
+  assert.equal(store.samples.filter(s => s.id === 'msg_t')[0].at, second.at);
+});
+
+test('buildUsageReport: samples handed over twice (daemon store + cold scan) are counted once', () => {
+  const now = Date.parse('2026-07-16T18:00:00Z');
+  const samples = [];
+  for (let i = 10; i >= 0; i--) {
+    samples.push({ agent: 'claude', at: now - i * 60_000, weighted: 1000, modelPool: 'sonnet' });
+  }
+  const used = claudeSamples => buildUsageReport({ now, claudeSamples, codexSamples: [], calibration: {} })
+    .agents.find(a => a.agent === 'claude').windows[0].ladder.used;
+  assert.equal(used(samples), 11_000);
+  assert.equal(used([...samples, ...samples.map(s => ({ ...s }))]), 11_000);
+
+  const withIds = samples.map((s, i) => ({ ...s, id: `msg_${i}`, at: s.at - 1 }));
+  assert.equal(used([...samples, ...withIds, ...withIds]), used([...samples, ...withIds]));
+  assert.equal(used([...withIds, ...withIds]), 11_000);
+  const repeatedLines = [...withIds, ...withIds.map(s => ({ ...s, at: s.at + 1 }))];
+  assert.equal(used(repeatedLines), 11_000, 'one message id, two lines each, counted once');
+});
+
+// --- review fixes: windows and anchors ---
+
+test('reconstructWindowStart: continuous work never reaches back past one window', () => {
+  const now = Date.parse('2026-07-16T18:00:00Z');
+  const samples = [];
+  for (let minutes = 0; minutes <= 330; minutes += 10) {
+    samples.push({ at: now - minutes * 60_000, weighted: 100 });
+  }
+  const start = reconstructWindowStart(samples, { now });
+  assert.equal(start, now - 30 * 60_000, 'the chain began 5.5h ago, so this window began 30 minutes ago');
+  assert.ok(now - start <= 5 * 3_600_000);
+});
+
+test('pctSpaceEta: points from the window that just rolled do not read as idle', () => {
+  const now = Date.parse('2026-07-16T18:00:00Z');
+  const eta = pctSpaceEta([
+    { at: now - 100 * 60_000, pct: 90, resetsAtMs: now - 70 * 60_000 },
+    { at: now - 30 * 60_000, pct: 5, resetsAtMs: now + 4 * 3_600_000 },
+    { at: now, pct: 40, resetsAtMs: now + 4 * 3_600_000 },
+  ], { now });
+  assert.equal(eta.idle, false);
+  assert.ok(eta.burnPerMin > 1.1 && eta.burnPerMin < 1.2, `burn ${eta.burnPerMin}`);
+  assert.ok(eta.eta.loMs > 0);
+
+  const noResets = pctSpaceEta([
+    { at: now - 100 * 60_000, pct: 90 },
+    { at: now - 30 * 60_000, pct: 5 },
+    { at: now, pct: 40 },
+  ], { now });
+  assert.equal(noResets.idle, false, 'a drop in pct alone marks the roll');
+});
+
+test('resolveClaudeResetAnchor: a fallback probe time is not a window reset', () => {
+  const now = Date.now();
+  const mk = resetSource => ({
+    a: { key: 'a', agent: 'claude', status: 'stopped', limitType: '5h', detectedAt: now,
+      resetAt: now + 3_600_000, resetSource },
+  });
+  assert.equal(resolveClaudeResetAnchor({ sessions: mk('fallback'), now }).resetAtMs, null);
+  assert.equal(resolveClaudeResetAnchor({ sessions: mk(undefined), now }).resetAtMs, null);
+  const real = resolveClaudeResetAnchor({ sessions: mk('banner'), now });
+  assert.equal(real.resetAtMs, now + 3_600_000 - 60_000);
+  assert.equal(real.source, 'banner');
+});
+
+// --- review fixes: exact readings ---
+
+const writeDrop = (dir, name, payload, ageMs) => {
+  const path = join(dir, name);
+  writeFileSync(path, JSON.stringify(payload));
+  const when = new Date(Date.now() - ageMs);
+  utimesSync(path, when, when);
+};
+
+test('readExactClaudeFromStatusline: a newer drop without limits does not hide a valid older one', () => {
+  const dir = join(DIR, 'drops-null');
+  mkdirSync(dir, { recursive: true });
+  const resetsAt = Math.floor(Date.now() / 1000) + 3600;
+  writeDrop(dir, 'usage-old.json', { rate_limits: { five_hour: { used_percentage: 61, resets_at: resetsAt } } }, 60_000);
+  writeDrop(dir, 'usage-new.json', { rate_limits: null, at: Date.now() }, 1000);
+  writeDrop(dir, 'usage-empty.json', { rate_limits: {} }, 500);
+
+  const exact = readExactClaudeFromStatusline({ dir });
+  assert.equal(exact.fiveHour.used_percentage, 61);
+});
+
+test('readExactClaudeFromStatusline and buildUsageReport ignore a window that has already ended', () => {
+  const dir = join(DIR, 'drops-ended');
+  mkdirSync(dir, { recursive: true });
+  const now = Date.now();
+  const ended = Math.floor(now / 1000) - 120;
+  writeDrop(dir, 'usage-a.json', { rate_limits: { five_hour: { used_percentage: 95, resets_at: ended } } }, 1000);
+  assert.equal(readExactClaudeFromStatusline({ dir, now }), null);
+
+  const report = buildUsageReport({
+    now,
+    claudeSamples: [{ agent: 'claude', at: now - 60_000, weighted: 1000, modelPool: 'sonnet' }],
+    codexSamples: [],
+    calibration: {},
+    exactClaude: { fiveHour: { used_percentage: 95, resets_at: ended }, sevenDay: null },
+  });
+  const w = report.agents.find(a => a.agent === 'claude').windows[0];
+  assert.notEqual(w.ladder.tier, 'exact');
+  assert.equal(usageExitCode({ ...report, warnAt: [80, 95] }), 0);
+});
+
+test('buildUsageReport: the exact 5h percentage survives a mixed Opus + Sonnet history', () => {
+  const now = Date.parse('2026-07-16T18:00:00Z');
+  const claudeSamples = [];
+  for (let i = 20; i >= 0; i--) {
+    claudeSamples.push({ agent: 'claude', at: now - i * 60_000, weighted: 1000, modelPool: i % 2 ? 'opus' : 'sonnet' });
+  }
+  const report = buildUsageReport({
+    now,
+    claudeSamples,
+    codexSamples: [],
+    calibration: {},
+    exactClaude: { fiveHour: { used_percentage: 77, resets_at: (now + 2 * 3_600_000) / 1000 } },
+  });
+  const windows = report.agents.find(a => a.agent === 'claude').windows;
+  const combined = windows.find(w => w.label === '5h');
+  assert.equal(combined.ladder.tier, 'exact');
+  assert.equal(combined.ladder.pct, 77);
+  assert.ok(windows.some(w => w.label === '5h/opus'));
+  assert.ok(windows.some(w => w.label === '5h/sonnet'));
+});
+
+test('buildUsageReport: single-bucket used tokens come from the same pool the ceiling was recorded for', () => {
+  const now = Date.parse('2026-07-16T18:00:00Z');
+  const claudeSamples = [
+    { agent: 'claude', at: now - 10 * 60_000, weighted: 100_000, modelPool: 'other' },
+    { agent: 'claude', at: now - 5 * 60_000, weighted: 1000, modelPool: 'sonnet' },
+  ];
+  const calibration = { 'claude:5h:sonnet': [{ weightedTokens: 10_000, formulaV: 1, at: 1 }] };
+  const report = buildUsageReport({ now, claudeSamples, codexSamples: [], calibration });
+  const w = report.agents.find(a => a.agent === 'claude').windows[0];
+  assert.equal(w.ladder.used, 1000);
+  assert.equal(w.ladder.tier, 'calibrated');
+  assert.equal(Math.round(w.ladder.pct), 10);
+});
+
+test('ETA warnings: a band clamped to the reset is not an imminent wall; a real wall still fires', () => {
+  const now = Date.parse('2026-07-16T18:00:00Z');
+  const report = (resetMinutes, from, to) => {
+    const resetsAtMs = now + resetMinutes * 60_000;
+    return buildUsageReport({
+      now,
+      claudeSamples: [],
+      codexSamples: [],
+      calibration: {},
+      exactClaude: { fiveHour: { used_percentage: to, resets_at: resetsAtMs / 1000 } },
+      exactPctHistory: [
+        { at: now - 30 * 60_000, pct: from, resetsAtMs },
+        { at: now, pct: to, resetsAtMs },
+      ],
+    });
+  };
+  const fire = r => {
+    const store = { fired: {}, pending: {} };
+    const opts = { warnAt: [95], etaWarnMin: [60, 30, 10] };
+    evaluateUsageWarnings(r, store, opts);
+    return evaluateUsageWarnings(r, store, opts);
+  };
+
+  // 20% at 0.1 %/min: the wall is ~11h out, the window resets in 25 minutes
+  const slow = report(25, 17, 20);
+  assert.equal(slow.agents[0].windows[0].eta.resetsFirst, true);
+  assert.equal(fire(slow).filter(f => f.kind === 'eta').length, 0);
+
+  // 70% → 80% in 30 minutes: the wall is ~51-69 minutes out, the reset 3h away
+  const fast = report(180, 70, 80);
+  assert.equal(fast.agents[0].windows[0].eta.resetsFirst, undefined);
+  assert.deepEqual(fire(fast).filter(f => f.kind === 'eta').map(f => f.threshold), [60]);
+});
+
+test('pruneStatuslineDrops removes stale drops and leaves the shim files alone', () => {
+  const dir = join(DIR, 'drops-prune');
+  mkdirSync(dir, { recursive: true });
+  const day = 24 * 3_600_000;
+  writeDrop(dir, 'usage-stale.json', { rate_limits: null }, 2 * day);
+  writeDrop(dir, 'usage-fresh.json', { rate_limits: null }, 60_000);
+  writeDrop(dir, 'statusline-original.json', { command: 'echo hi' }, 3 * day);
+  writeFileSync(join(dir, 'statusline-shim.js'), '// shim');
+
+  assert.equal(pruneStatuslineDrops({ dir }), 1);
+  assert.equal(existsSync(join(dir, 'usage-stale.json')), false);
+  assert.equal(existsSync(join(dir, 'usage-fresh.json')), true);
+  assert.equal(existsSync(join(dir, 'statusline-original.json')), true);
+  assert.equal(existsSync(join(dir, 'statusline-shim.js')), true);
 });

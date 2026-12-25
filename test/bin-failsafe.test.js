@@ -16,10 +16,10 @@ const test = process.platform === 'win32'
   ? (name, fn) => baseTest(name, { skip: 'unix-only surface (sh/PATH/tmux)' }, fn)
   : baseTest;
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync, copyFileSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, copyFileSync, writeFileSync, existsSync, readFileSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const REAL_BIN = fileURLToPath(new URL('../bin/unsnooze.js', import.meta.url));
@@ -121,6 +121,91 @@ test('daemon with missing src/ exits 0 quietly (launchd KeepAlive crash-loop gua
   const r = run(['daemon']);
   assert.equal(r.status, 0, `daemon must exit 0, got ${r.status}: ${r.stderr}`);
   assert.doesNotMatch(r.stderr, /MODULE_NOT_FOUND|Cannot find module/);
+});
+
+test('a fallback agent binary that cannot start says why and exits 127', () => {
+  const r = run(['_run', 'claude', 'hello'], { UNSNOOZE_CLAUDE_BIN: join(DIR, 'no-such-agent') });
+  assert.equal(r.status, 127, `expected exit 127, got ${r.status}: ${r.stderr}`);
+  assert.match(r.stderr, /failed to launch .*no-such-agent/);
+  assert.match(r.stderr, /ENOENT/);
+});
+
+test('`unsnooze update` without bash says so instead of a bare exit 1', () => {
+  const emptyPath = join(DIR, 'empty-path');
+  mkdirSync(emptyPath, { recursive: true });
+  const r = run(['update'], { PATH: emptyPath });
+  assert.equal(r.status, 127, `expected exit 127, got ${r.status}: ${r.stderr}`);
+  assert.match(r.stderr, /could not start bash/);
+});
+
+// An install where accounts/config.js loads but accounts/daemon.js does not.
+function halfInstalledAccounts() {
+  const root = mkdtempSync(join(DIR, 'half-'));
+  mkdirSync(join(root, 'bin'));
+  mkdirSync(join(root, 'src', 'accounts'), { recursive: true });
+  copyFileSync(REAL_BIN, join(root, 'bin', 'unsnooze.js'));
+  writeFileSync(join(root, 'package.json'), JSON.stringify({ name: 'unsnooze', type: 'module' }));
+  writeFileSync(join(root, 'src', 'accounts', 'config.js'), 'export const hasAccounts = () => true;\n');
+  return join(root, 'bin', 'unsnooze.js');
+}
+
+test('daemon with accounts configured but accounts/daemon.js missing exits 0 quietly', () => {
+  const r = spawnSync(process.execPath, [halfInstalledAccounts(), 'daemon'], {
+    encoding: 'utf-8',
+    env: { ...process.env, UNSNOOZE_STATE_DIR: join(DIR, 'state') },
+  });
+  assert.equal(r.status, 0, `daemon must exit 0, got ${r.status}: ${r.stderr}`);
+  assert.doesNotMatch(r.stderr, /MODULE_NOT_FOUND|Cannot find module/);
+});
+
+test('daemon with an invalid accounts.json still starts the plain watcher', async () => {
+  const stateDir = join(DIR, 'invalid-accounts-state');
+  const home = join(DIR, 'invalid-accounts-home');
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  mkdirSync(home, { recursive: true });
+  writeFileSync(join(stateDir, 'accounts.json'), JSON.stringify({ version: 99 }), { mode: 0o600 });
+  chmodSync(join(stateDir, 'accounts.json'), 0o600);
+  const child = spawn(process.execPath, [REAL_BIN, 'daemon'], {
+    stdio: ['ignore', 'ignore', 'pipe'],
+    env: {
+      ...process.env,
+      HOME: home, USERPROFILE: home,
+      UNSNOOZE_STATE_DIR: stateDir,
+      UNSNOOZE_CLAUDE_DIR: join(home, '.claude'),
+      UNSNOOZE_CODEX_DIR: join(home, '.codex'),
+      UNSNOOZE_SYSTEMD_USER_DIR: join(home, 'systemd'),
+      UNSNOOZE_LAUNCH_AGENTS_DIR: join(home, 'agents'),
+      UNSNOOZE_UPDATE_CHECK: '0',
+      UNSNOOZE_NOTIFICATIONS: 'off',
+      UNSNOOZE_LEGACY_DAEMON: '',
+    },
+  });
+  let stderr = '';
+  child.stderr.on('data', chunk => { stderr += chunk; });
+  try {
+    const deadline = Date.now() + 15_000;
+    while (!/account config unreadable/.test(stderr) && Date.now() < deadline && child.exitCode === null) {
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    assert.match(stderr, /account config unreadable/);
+    await new Promise(resolve => setTimeout(resolve, 1000));
+    assert.equal(child.exitCode, null, 'the plain watcher keeps running instead of crashing');
+  } finally {
+    child.kill('SIGKILL');
+  }
+});
+
+test('every public router command is a named command, not an agent launch', () => {
+  const source = readFileSync(REAL_BIN, 'utf-8');
+  const quoted = block => [...block.matchAll(/'([^']+)'/g)].map(m => m[1]);
+  const userFacing = quoted(source.match(/const USER_FACING = new Set\(\[([^\]]*)\]\)/)[1]);
+  const named = quoted(source.match(/const NAMED_COMMANDS = new Set\(\[([^\]]*)\]\)/)[1]);
+  const known = new Set([...userFacing, ...named]);
+  const labels = [...source.matchAll(/^ {4}case '([^']+)':/gm)].map(m => m[1]);
+  assert.ok(labels.includes('prime') && labels.includes('usage'));
+  const missing = labels.filter(label => !known.has(label));
+  assert.deepEqual(missing, [], 'these would be treated as an agent launch');
+  assert.ok(userFacing.includes('prime'), 'prime gets the normal update notices');
 });
 
 test('a healthy install is unaffected: help still routes normally', () => {

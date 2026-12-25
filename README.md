@@ -226,8 +226,9 @@ unsnooze is a **scheduler that presses your keys — not an auto-approver.**
 - **Never presses a menu option blind**, and never selects "Upgrade your plan".
 - **No `--dangerously-skip-permissions`, no auto-trust, no auto-approve.** What
   your agent does after the wake is governed by its own permission model.
-- **No telemetry.** One daily version check to npm (`updateCheck=false` turns it
-  off) and ntfy push only if you set it up. State stays in `~/.unsnooze`.
+- **No telemetry.** The daily version check to npm is off by default
+  (`unsnooze config set updateCheck on` enables it) and ntfy push only if you set
+  it up. State stays in `~/.unsnooze`.
 - **Reversible.** Every file it edits is backed up; `unsnooze uninstall` removes
   every change. Releases are published with npm provenance.
 - **Fleet (multi-machine) uses your own SSH** — no ports, no tokens, no weakened

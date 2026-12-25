@@ -44,12 +44,18 @@ function runAgentFallback(agentId, args) {
     stdio: 'inherit',
     env: { ...process.env, UNSNOOZE_ACTIVE: '1' },
   });
+  // A binary that cannot be started (ENOENT, a .cmd shim) reports only through
+  // r.error, with a null status — without this it would be a bare, silent exit 1.
+  if (r.error) {
+    process.stderr.write(`unsnooze: failed to launch ${bin}: ${r.error.message}\n`);
+    return 127;
+  }
   return r.status ?? 1;
 }
 
 // Only human-facing commands may print update notices — never the wrapper
 // passthrough, hooks, or daemons (their output lands in agent panes/logs).
-const USER_FACING = new Set(['status', 'resume-now', 'cancel', 'message', 'config', 'logs', 'report', 'sessions', 'reap', 'doctor', 'preview', 'usage', 'dashboard', 'hosts', 'fleet', 'prompt', 'design', 'help', '-h', '--help', '--help-unsnooze']);
+const USER_FACING = new Set(['status', 'resume-now', 'cancel', 'message', 'config', 'logs', 'report', 'sessions', 'reap', 'doctor', 'preview', 'usage', 'dashboard', 'hosts', 'fleet', 'prompt', 'prime', 'design', 'help', '-h', '--help', '--help-unsnooze']);
 
 // Every named subcommand; anything else (or no args) is an agent launch.
 const NAMED_COMMANDS = new Set([
@@ -96,6 +102,53 @@ async function maybeUpdateNotices() {
       spawnDetached(['_update-check']);
     }
   } catch { /* update UX must never break a command */ }
+}
+
+// daemon.log is launchd/systemd-captured stdout+stderr. launchd holds an open
+// fd on it for our whole lifetime, so rotation must be copy-truncate: renaming
+// would leave launchd appending to the renamed inode forever, with no fresh
+// daemon.log until the next respawn.
+async function rotateDaemonLog() {
+  const loggerMod = await safeImport('../src/logger.js');
+  const configMod = await safeImport('../src/config.js');
+  if (!loggerMod || !configMod) return;
+  const { join } = await import('node:path');
+  loggerMod.copyTruncateIfLarge(join(configMod.STATE_DIR, 'daemon.log'));
+}
+
+// `unsnooze daemon` with managed accounts. Returns an exit code, or null to
+// fall through to the legacy watcher (no accounts, or a config that cannot be
+// read — the GUI watcher does not need accounts).
+//
+// A bare `daemon` under the installed unit is the unit's main process and must
+// stay in the foreground: a supervisor detached by `ensure` is killed with the
+// unit's cgroup when that process exits, and the unit respawns it every 30s.
+// Interactive calls, and `daemon ensure`, keep the detached supervisor.
+// Background path: a half-written install exits 0 quietly (see above).
+async function runManagedAccountDaemon() {
+  const accountConfig = await safeImport('../src/accounts/config.js');
+  if (!accountConfig) return null;
+  const explicit = rest.length > 0;
+  if (!explicit) {
+    try {
+      if (!accountConfig.hasAccounts()) return null;
+    } catch (err) {
+      process.stderr.write(`unsnooze: account config unreadable (${err.message}) — running the plain daemon.\n`);
+      return null;
+    }
+  }
+  const daemonMod = await safeImport('../src/accounts/daemon.js');
+  if (!daemonMod) {
+    if (explicit) process.stderr.write('unsnooze: the account daemon is unavailable (install incomplete?).\n');
+    return explicit ? 1 : 0;
+  }
+  if (explicit) return daemonMod.cmdAccountDaemon(rest);
+  await rotateDaemonLog();
+  const installMod = await safeImport('../src/install.js');
+  // A terminal is never the unit, even one a systemd user service started.
+  const supervised = installMod?.isSupervised?.() === true && !process.stdin.isTTY && !process.stdout.isTTY;
+  if (supervised) return daemonMod.runForegroundAccountSupervisor();
+  return daemonMod.cmdAccountDaemon(['ensure']);
 }
 
 async function main() {
@@ -244,6 +297,10 @@ async function main() {
     case 'update': {
       const { fileURLToPath } = await import('node:url');
       const result = spawnSync('bash', [fileURLToPath(new URL('./unsnooze-update', import.meta.url))], { stdio: 'inherit' });
+      if (result.error) {
+        process.stderr.write(`unsnooze: could not start bash to run the update: ${result.error.message}\n`);
+        return 127;
+      }
       return result.status ?? 1;
     }
     case '_update-check': {
@@ -255,11 +312,8 @@ async function main() {
       // --on-demand belongs to the legacy Windows autostart protocol, even
       // when managed accounts exist. Never feed it to the account CLI parser.
       if (process.env.UNSNOOZE_LEGACY_DAEMON !== '1' && !rest.includes('--on-demand')) {
-        const accountConfig = await safeImport('../src/accounts/config.js');
-        if (accountConfig && (rest.length || accountConfig.hasAccounts())) {
-          const { cmdAccountDaemon } = await import('../src/accounts/daemon.js');
-          return cmdAccountDaemon(rest.length ? rest : ['ensure']);
-        }
+        const accountCode = await runManagedAccountDaemon();
+        if (accountCode !== null) return accountCode;
       }
       // Persistent resumer + transcript watcher: detects and revives limit
       // stops from GUI surfaces (VS Code extension, desktop apps) where no
@@ -325,11 +379,7 @@ async function main() {
         // copy-truncate: renaming would leave launchd appending to the renamed
         // inode forever, with no fresh daemon.log until the next respawn.
         const loggerMod = await safeImport('../src/logger.js');
-        const configMod = await safeImport('../src/config.js');
-        if (loggerMod && configMod) {
-          const { join } = await import('node:path');
-          loggerMod.copyTruncateIfLarge(join(configMod.STATE_DIR, 'daemon.log'));
-        }
+        await rotateDaemonLog();
         // Version-skew guard: when npm swaps the package underneath us, exit
         // cleanly so launchd/systemd restart the daemon on the fresh code.
         // Interval stays at 15 minutes on purpose — a tighter loop raises the
