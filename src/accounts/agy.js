@@ -87,6 +87,20 @@ function option(args, name) {
   return index >= 0 ? args[index + 1] : args.find(a => a.startsWith(`${name}=`))?.slice(name.length + 1);
 }
 
+async function agyPaneText(lease, { mux, matchesLease, ownsPane }) {
+  if (!lease?.pane || !mux || !await matchesLease(lease, { mux })
+    || !await ownsPane(lease, { mux, matchesLease })) return null;
+  return mux.capturePaneVisible ? mux.capturePaneVisible(lease.pane) : mux.capturePane(lease.pane, 12);
+}
+
+export async function agyGenerating(lease, {
+  mux = lease?.pane ? getMultiplexer(lease.mux, { owner: lease.paneOwner }) : null,
+  matchesLease = leaseMatches, ownsPane = paneOwnedByRecord,
+} = {}) {
+  const text = await agyPaneText(lease, { mux, matchesLease, ownsPane });
+  return text !== null && isBusy(text, agyAgent.patterns.busyPatterns);
+}
+
 // Threshold handoff may only interrupt a stable empty composer belonging to
 // this native child. A busy pane, an unsubmitted draft, or ambiguous identity
 // keeps the current session running. Never infer an arbitrary latest session.
@@ -95,11 +109,8 @@ export async function agyIdleConversation(lease, { sessionId, cwd = process.cwd(
   matchesLease = leaseMatches, ownsPane = paneOwnedByRecord,
   latestSessionId = (directory, at) => agyAgent.latestSessionId(directory, at, undefined, { requireTimestamp: true, since: startedAt }),
 } = {}) {
-  if (!lease?.pane || !mux || !await matchesLease(lease, { mux })
-    || !await ownsPane(lease, { mux, matchesLease })) return null;
-  const text = await (mux.capturePaneVisible
-    ? mux.capturePaneVisible(lease.pane) : mux.capturePane(lease.pane, 12));
-  if (isBusy(text, agyAgent.patterns.busyPatterns)) return null;
+  const text = await agyPaneText(lease, { mux, matchesLease, ownsPane });
+  if (text === null || isBusy(text, agyAgent.patterns.busyPatterns)) return null;
   const lines = stripAnsi(text).trimEnd().split('\n').slice(-6);
   const composer = lines.findLast(line => /^\s*[›❯>]/.test(line));
   if (!composer || !/^\s*[›❯>]\s*$/.test(composer)) return null;
@@ -112,7 +123,8 @@ export async function agyIdleConversation(lease, { sessionId, cwd = process.cwd(
 export async function runManagedAgy(args, { stateDir = STATE_DIR, launchFn = null,
   nativePath = join(homedir(), '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
   selectFn = selectRoutingAccount, readStateFn = null, updateStateFn = null,
-  ownerAliveFn = agyOwnerAlive, idleFn = agyIdleConversation, intervalMs = 5000,
+  ownerAliveFn = agyOwnerAlive, idleFn = agyIdleConversation, generatingFn = agyGenerating,
+  intervalMs = 5000,
 } = {}) {
   const profile = readAccounts(stateDir).providers.agy;
   if (!profile?.accounts.some(a => a.enabled)) throw new Error('No enabled Antigravity account.');
@@ -163,6 +175,7 @@ export async function runManagedAgy(args, { stateDir = STATE_DIR, launchFn = nul
       installAgyCredential(account, nativePath);
       journal.phase = 'prepared'; atomicPrivateJson(journalPath, journal);
       let child = null, lease = null, switching = null, inFlight = null, ended = false, lastIdle = null;
+      let generated = false, progressed = false;
       // agy's log watcher can record the stop that caused a switch without a
       // lease, or only after the switch. This child already continues that
       // conversation, so waking it again later would repeat the turn.
@@ -181,16 +194,19 @@ export async function runManagedAgy(args, { stateDir = STATE_DIR, launchFn = nul
       };
       const check = async () => {
         if (!lease || !child || switching || ended) return;
-        settleAnsweredStops();
         saveAgyCredential(account, nativePath);
         const stopped = Object.values(read().sessions || {}).find(s => s.agent === 'agy'
           && s.leaseId === lease.leaseId && s.status === 'stopped' && s.sessionId);
         let idle = null;
         if (!stopped) {
           idle = await idleFn(lease, { sessionId: journal.sessionId, cwd: journal.cwd, startedAt: journal.startedAt });
+          if (resumeTarget && !idle && !generated) generated = await generatingFn(lease);
           const previous = lastIdle;
           lastIdle = idle;
           if (!idle || !previous || previous.sessionId !== idle.sessionId || previous.signature !== idle.signature) return;
+          // agy records no model output: a turn seen generating, then settled
+          // at its composer with no new stop, is the evidence of an answer.
+          if (generated) progressed = true;
         }
         const next = await selectFn('agy', { stateDir, model, reason: stopped ? 'limit' : 'request', refresh: true,
           exclude: stopped ? [account.id] : [], minFetchedAt: stopped?.detectedAt || 0 });
@@ -234,8 +250,10 @@ export async function runManagedAgy(args, { stateDir = STATE_DIR, launchFn = nul
         ended = true; clearInterval(timer);
         if (inFlight) await inFlight;
         saveAgyCredential(account, nativePath);
-        // A failed child answered nothing: its stop stays queued for a retry.
-        if (code === 0) settleAnsweredStops();
+        // A child that answered nothing leaves its stop queued for a retry.
+        if (code === 0 || progressed) {
+          try { settleAnsweredStops(); } catch {}
+        }
         if (!ownerAliveFn(journal)) {
           journal.phase = 'complete'; atomicPrivateJson(journalPath, journal);
         }

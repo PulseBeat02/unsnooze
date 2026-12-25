@@ -145,10 +145,12 @@ test('one quota stop seen by the pane monitor and the log watcher is one queue e
   await watcher.tick();
   const now = new Date();
   writeFileSync(join(root, fileName(now)), [...startup(now), forwarding(now), quotaLine(now)].join('\n') + '\n');
-  await watcher.tick();
+  const emitted = await watcher.tick();
+  assert.equal(emitted, 1);
   const queued = Object.values(readState().sessions);
   assert.equal(queued.length, 1);
   assert.equal(queued[0].pane, '%1');
+  assert.ok(Number.isFinite(queued[0].bannerAt));
   assert.ok(Math.abs(queued[0].resetAt - resetAt) < 5_000, `one reset time: ${queued[0].resetAt}`);
   delete process.env.UNSNOOZE_AGENT_AGY;
 });
