@@ -184,3 +184,78 @@ test('persisted affinity requests an exact resume before a first-attempt thresho
     assert.equal(readResumeRequest(launchId, s.stateDir).sessionId, 'same-conversation');
   } finally { await s.close(); }
 });
+
+const REFUSAL_ANSWER = { type: 'error',
+  error: { type: 'provider_error', code: 'provider_error', message: 'Provider request failed.' } };
+const UNREADABLE_LINE = /^unsnooze: \d{4}-[\d:.T-]+Z claude returned status 400 with an unreadable error body\.$/;
+
+const refuse = async (t, body, options = {}) => {
+  const lines = [];
+  let markLogged;
+  const logged = new Promise(resolve => { markLogged = resolve; });
+  t.mock.method(console, 'error', line => { lines.push(line); markLogged(); });
+  const s = await fixture({ fetchFn: async () => new Response(body, { status: 400 }), ...options });
+  try {
+    const r = await fetch(s.url + '/claude/v1/messages', { method: 'POST',
+      headers: { authorization: `Bearer ${s.token}` }, body: '{"prompt":"FAKE_REQUEST_BODY"}' });
+    assert.equal(r.status, 400);
+    assert.deepEqual(await r.json(), REFUSAL_ANSWER);
+    await logged;
+  } finally { await s.close(); }
+  assert.equal(lines.length, 1);
+  return lines[0];
+};
+
+test('should log the type and message of a refused request on one line', async t => {
+  const line = await refuse(t, JSON.stringify({ type: 'error',
+    error: { type: 'invalid_request_error', message: 'max_tokens:\r\n is\u0000 too large' } }));
+  assert.match(line, /^unsnooze: \d{4}-[\d:.T-]+Z claude returned status 400 /);
+  assert.ok(line.endsWith('error.type "invalid_request_error" and error.message "max_tokens:  is too large".'));
+  assert.doesNotMatch(line, /FAKE_REQUEST_BODY|fake-provider|fake-account/);
+});
+
+test('should redact credentials and emails before shortening the message', async t => {
+  const secrets = ['Bearer abc.def-123456', 'sk-ant-oat01-FAKEKEY', 'eyJhbGci.eyJzdWIi.c2ln',
+    'Zq3'.repeat(20), 'person@example.com'];
+  const line = await refuse(t, JSON.stringify({ error: { type: 'invalid_request_error',
+    message: `${'x '.repeat(140)}${secrets.join(' ')}` } }));
+  assert.doesNotMatch(line, /abc\.def|FAKEKEY|eyJ|Zq3|person|example/);
+  assert.match(line, /\[redacted\]/);
+
+  const message = JSON.parse(line.slice(line.indexOf('error.message ') + 'error.message '.length, -1));
+  assert.equal(message.length, 300);
+});
+
+test('should not log raw text from a refusal that is not a JSON error object', async t => {
+  for (const body of ['FAKE_SECRET_FROM_PROVIDER', '{"detail":"FAKE_SECRET_FROM_PROVIDER"}', 'null', null]) {
+    assert.match(await refuse(t, body), UNREADABLE_LINE);
+  }
+});
+
+test('should not log a refusal body over the size cap', async t => {
+  const body = JSON.stringify({ error: { type: 'invalid_request_error', message: 'y '.repeat(16 * 1024) } });
+  assert.match(await refuse(t, body), UNREADABLE_LINE);
+});
+
+test('should answer at once and stop reading a stalled refusal body when the request aborts', async t => {
+  let cancelled = false;
+  const body = new ReadableStream({ cancel: () => { cancelled = true; } });
+  assert.match(await refuse(t, body, { requestTimeoutMs: 200 }), UNREADABLE_LINE);
+  assert.equal(cancelled, true);
+});
+
+test('should log nothing for an expired login', async t => {
+  const logged = t.mock.method(console, 'error', () => {});
+  let attempts = 0;
+  const s = await fixture({
+    selectFn: async () => ++attempts === 1 ? { account: { id: 'a' } } : { account: null, reason: 'expired_login' },
+    fetchFn: async () => new Response('{"error":{"type":"authentication_error","message":"FAKE_SECRET"}}', { status: 401 }),
+  });
+  try {
+    const r = await fetch(s.url + '/claude/v1/messages', { method: 'POST',
+      headers: { authorization: `Bearer ${s.token}` }, body: '{}' });
+    assert.equal(r.status, 401);
+    await r.text();
+    assert.equal(logged.mock.callCount(), 0);
+  } finally { await s.close(); }
+});

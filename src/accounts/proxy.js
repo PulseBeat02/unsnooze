@@ -17,6 +17,24 @@ const HOP_HEADERS = new Set(['connection', 'keep-alive', 'proxy-authenticate', '
   'te', 'trailer', 'transfer-encoding', 'upgrade', 'host', 'content-length', 'cookie', 'set-cookie',
   'authorization', 'x-api-key', 'x-openai-actor-authorization', 'chatgpt-account-id', 'x-unsnooze-launch']);
 
+const BAD_REQUEST_STATUS = 400;
+const PROVIDER_FAILED_MESSAGE = 'Provider request failed.';
+
+const ERROR_BODY_LIMIT = 16 * 1024;
+const LOGGED_TEXT_LIMIT = 300;
+
+const LINE_BREAKS = /[\t\n\v\f\r\u0085\u2028\u2029]+/g;
+const CONTROL_CHARACTERS = /[\p{Cc}\p{Cf}]/gu;
+
+const REDACTION = '[redacted]';
+const SENSITIVE_PATTERNS = [
+  /[^\s@"'<>]{1,64}@[^\s@"'<>]{1,255}/g,
+  /\bbearer\s+[\w.~+/=-]{8,}/gi,
+  /\bsk-[\w-]+/g,
+  /\beyJ[\w-]*(?:\.[\w-]*){2,4}/g,
+  /[\w+/=~-]{32,}/g,
+];
+
 export function routerToken(stateDir = STATE_DIR) {
   mkdirSync(stateDir, { recursive: true, mode: 0o700 });
   const path = join(stateDir, 'router-token');
@@ -95,6 +113,38 @@ async function readBody(req, maxBytes) {
   }
   return Buffer.concat(chunks);
 }
+
+const loggable = value => {
+  if (typeof value !== 'string') {
+    return 'missing';
+  }
+
+  let text = value.replace(LINE_BREAKS, ' ').replace(CONTROL_CHARACTERS, '');
+  for (const pattern of SENSITIVE_PATTERNS) {
+    text = text.replace(pattern, REDACTION);
+  }
+
+  return JSON.stringify(text.slice(0, LOGGED_TEXT_LIMIT));
+};
+
+const describeRefusal = async (upstream, signal) => {
+  try {
+    const stream = Readable.fromWeb(upstream.body, { signal });
+    const body = await readBody(stream, ERROR_BODY_LIMIT);
+    const error = JSON.parse(body.toString('utf8'))?.error;
+    if (error && typeof error === 'object') {
+      return `error.type ${loggable(error.type)} and error.message ${loggable(error.message)}`;
+    }
+  } catch { /* too large, aborted or not JSON: never log raw text */ }
+
+  return 'an unreadable error body';
+};
+
+const logRefusal = async (provider, upstream, signal) => {
+  const refusal = await describeRefusal(upstream, signal);
+  const time = new Date().toISOString();
+  console.error(`unsnooze: ${time} ${provider} returned status ${upstream.status} with ${refusal}.`);
+};
 
 function rateReset(headers, now) {
   const seconds = Number(headers.get('retry-after'));
@@ -297,8 +347,7 @@ export async function startAccountProxy({ stateDir = STATE_DIR, host = '127.0.0.
                 rateReset(upstream.headers, Date.now()));
             }
           }
-          // Bodies are deliberately not returned/logged: OAuth errors sometimes
-          // echo a credential. Record only status and bounded retry time.
+          // 401/429 bodies are never returned or logged: OAuth errors can echo a credential.
           if (!upstream.bodyUsed) await upstream.body?.cancel();
           lastFailure = upstream.status === 401 ? 'expired_login' : 'quota_exhausted';
           await failureFn(route.provider, account.id, lastFailure, {
@@ -307,10 +356,15 @@ export async function startAccountProxy({ stateDir = STATE_DIR, host = '127.0.0.
           exclude.push(account.id);
           continue;
         }
+        if (upstream.status === BAD_REQUEST_STATUS) {
+          // Answer first, so a stalled error body cannot delay the client.
+          reply(res, upstream.status, 'provider_error', PROVIDER_FAILED_MESSAGE);
+          return await logRefusal(route.provider, upstream, controller.signal);
+        }
         if (!upstream.ok) {
           await upstream.body?.cancel();
           return reply(res, upstream.status, upstream.status === 403 ? 'permission_error' : 'provider_error',
-            upstream.status === 403 ? 'Provider denied account access.' : 'Provider request failed.');
+            upstream.status === 403 ? 'Provider denied account access.' : PROVIDER_FAILED_MESSAGE);
         }
         const headers = {};
         for (const [key, value] of upstream.headers) {
